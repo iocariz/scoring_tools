@@ -301,7 +301,11 @@ def _decision_portfolio(tmp_path):
         _detail_row("shrink", 200.0, 110.0, 0.0, 90.0, 3.0, 1.4),
         _detail_row("base", 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, pile=0.0),
     ]
-    total = {**_detail_row("x", 350.0, 350.0, 90.0, 90.0, 2.5, 1.3), "group": "TOTAL", "segments": "grow, shrink, base"}
+    total = {
+        **_detail_row("x", 350e6, 351e6, 20.05e6, 19.05e6, 2.5, 1.3),
+        "group": "TOTAL",
+        "segments": "grow, shrink, base",
+    }
     configs = {
         "grow": "optimum_risk = 1.1",
         "shrink": "optimum_risk = 1.2",
@@ -394,5 +398,81 @@ def test_recommendation_states_the_gross_moves(tmp_path):
     _write_exec_recommendation(wb.active, 1, df, tmp_path, segments, "_base")
     text = "\n".join(str(c.value) for rowcells in wb.active.iter_rows() for c in rowcells if c.value)
 
-    assert "+€0.0M newly accepted · −€0.0M no longer accepted" in text  # 90 in / 90 out, in millions
-    assert "net" in text
+    assert "(€+1,000,000) net" in text
+    assert "Behind that net: +€20.1M newly accepted · −€19.1M no longer accepted" in text
+
+
+def _one_segment(tmp_path, config: str, **row):
+    from src.report.consolidation import _build_decision_table
+
+    (tmp_path / "seg" / "data").mkdir(parents=True)
+    (tmp_path / "seg" / "config_segment.toml").write_text(f"[preprocessing]\n{config}\n", encoding="utf-8")
+    df = pd.DataFrame([{**_detail_row("seg", 100.0, 180.0, 90.0, 10.0, 2.0, 1.1), **row}])
+    return _build_decision_table(df, tmp_path, {"seg": {}}, "_base").iloc[0]
+
+
+def test_target_met_compares_the_proposed_risk_with_the_target(tmp_path):
+    """The saved Feasible flag only says the optimiser did not fall back to its minimum-risk
+    point: a locked frontier point, or an older run, can sit above the target and still be
+    "feasible"."""
+    row = _one_segment(tmp_path, "optimum_risk = 0.96", optimum_risk_pct=0.9986)
+    assert row["target_met"] == "NO"
+
+
+def test_target_met_allows_for_rounding(tmp_path):
+    assert _one_segment(tmp_path, "optimum_risk = 1.1", optimum_risk_pct=1.10000001)["target_met"] == "yes"
+
+
+def test_hri_segment_shows_hri_risk_against_its_hri_target(tmp_path):
+    row = _one_segment(
+        tmp_path,
+        'risk_indicator = "hri_h6"\noptimum_hri = 0.8\noptimum_risk = 1.4',
+        actual_hri_pct=1.2,
+        optimum_hri_pct=0.75,
+        actual_h_den_h6=500.0,
+        optimum_h_den_h6=500.0,
+    )
+    assert row["policy"] == "optimised (HRI)"
+    assert (row["actual_risk_pct"], row["optimum_risk_pct"], row["risk_target_pct"]) == (1.2, 0.75, 0.8)
+    assert row["target_met"] == "yes"
+
+
+def test_fixed_cutoff_segment_has_no_target(tmp_path):
+    row = _one_segment(tmp_path, "optimum_risk = 1.1\n[preprocessing.fixed_cutoffs]\nsc_octroi_new_clus = [1]")
+    assert (row["policy"], row["risk_target_pct"], row["target_met"]) == ("fixed cutoffs", "n/a", "n/a")
+
+
+def test_segment_with_nothing_swapped_is_not_presented_as_an_optimisation(tmp_path):
+    """Also what a `--baseline` run looks like: the flag is not saved in the segment config."""
+    row = _one_segment(
+        tmp_path,
+        "optimum_risk = 1.1",
+        optimum_production=100.0,
+        production_delta=0.0,
+        swap_in_production=0.0,
+        swap_out_production=0.0,
+    )
+    assert (row["policy"], row["target_met"]) == ("no change", "n/a")
+
+
+def test_segment_inside_a_reporting_supersegment_is_a_row(tmp_path):
+    row = _one_segment(tmp_path, "optimum_risk = 1.1", group="pl_new/seg")
+    assert row["group"] == "seg · pl_new" and row["policy"] == "optimised"
+
+
+def test_decision_table_status_and_missed_target_cells_are_coloured(tmp_path):
+    from src.report.consolidation import _build_decision_table, _write_decision_table
+
+    df, segments = _decision_portfolio(tmp_path)
+    table = _build_decision_table(df, tmp_path, segments, "_base")
+    wb = Workbook()
+    _write_decision_table(wb.active, table, 1)
+    ws, columns = wb.active, list(table.columns)
+    by_group = {ws.cell(row=r, column=1).value: r for r in range(3, 3 + len(table))}
+    status_col, target_col = columns.index("status") + 1, columns.index("target_met") + 1
+
+    assert ws.cell(row=by_group["grow"], column=status_col).value == "OK"
+    fills = {name: ws.cell(row=r, column=status_col).fill.start_color.rgb for name, r in by_group.items()}
+    assert fills["grow"] != fills["shrink"]  # OK vs UNVERIFIED
+    assert ws.cell(row=by_group["shrink"], column=target_col).value == "NO"
+    assert ws.cell(row=by_group["shrink"], column=target_col).fill.start_color.rgb not in (None, "00000000")

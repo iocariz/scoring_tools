@@ -3170,7 +3170,10 @@ def _gross_moves_text(total_row, *, short: bool = False) -> str | None:
 
 
 _POLICY_OPTIMISED, _POLICY_BASELINE, _POLICY_FIXED = "optimised", "baseline (not optimised)", "fixed cutoffs"
+_POLICY_OPTIMISED_HRI, _POLICY_UNCHANGED = "optimised (HRI)", "no change"
 _NOT_APPLICABLE = "n/a"
+# Slack when comparing a proposed risk with its target (both are rounded percentages).
+_TARGET_TOLERANCE_PP = 1e-4
 
 
 def _build_decision_table(consolidated_df: pd.DataFrame, output_base, segments: dict, suffix: str) -> pd.DataFrame:
@@ -3188,10 +3191,15 @@ def _build_decision_table(consolidated_df: pd.DataFrame, output_base, segments: 
     infeasible = set(_infeasible_segments(output_base, segments, suffix))
     flags = _backtest_flags_by_segment(_read_backtest_consolidated(output_base, suffix), segments)
 
-    def measured_risk(row, prefix: str):
-        value, exposure = row.get(f"{prefix}_risk_pct"), row.get(f"{prefix}_todu_amt_pile_h6")
-        unmeasured = pd.isna(value) or (exposure is not None and pd.notna(exposure) and exposure <= 0)
+    def measured_risk(row, prefix: str, hri: bool):
+        rate_col, exposure_col = ("hri_pct", "h_den_h6") if hri else ("risk_pct", "todu_amt_pile_h6")
+        value, exposure = row.get(f"{prefix}_{rate_col}"), row.get(f"{prefix}_{exposure_col}")
+        unmeasured = value is None or pd.isna(value) or (exposure is not None and pd.notna(exposure) and exposure <= 0)
         return _NOT_APPLICABLE if unmeasured else float(value)
+
+    def unchanged(row) -> bool:
+        moves = [row.get("production_delta"), row.get("swap_in_production"), row.get("swap_out_production")]
+        return all(value is not None and pd.notna(value) and abs(value) < 1e-9 for value in moves)
 
     out = []
     for _, row in rows.iterrows():
@@ -3201,14 +3209,28 @@ def _build_decision_table(consolidated_df: pd.DataFrame, output_base, segments: 
         except Exception:
             logger.warning(f"Decision table: could not read the saved config of '{seg}'", exc_info=True)
             prep = {}
+        hri = prep.get("risk_indicator") == "hri_h6"
         if prep.get("baseline_mode"):
             policy = _POLICY_BASELINE
         elif prep.get("fixed_cutoffs"):
             policy = _POLICY_FIXED
+        elif unchanged(row):
+            # Nothing swapped in or out. A run started with --baseline lands here too: the CLI
+            # flag is not written to config_segment.toml, so it cannot be told from the config.
+            policy = _POLICY_UNCHANGED
         else:
-            policy = _POLICY_OPTIMISED
-        target = prep.get("optimum_hri") if prep.get("risk_indicator") == "hri_h6" else prep.get("optimum_risk")
-        has_target = policy == _POLICY_OPTIMISED and target is not None
+            policy = _POLICY_OPTIMISED_HRI if hri else _POLICY_OPTIMISED
+        # Risk shown on the indicator the segment was optimised on, so it compares with the target.
+        actual_risk, optimum_risk = measured_risk(row, "actual", hri), measured_risk(row, "optimum", hri)
+        target = prep.get("optimum_hri") if hri else prep.get("optimum_risk")
+        has_target = policy in (_POLICY_OPTIMISED, _POLICY_OPTIMISED_HRI) and target is not None
+        if not has_target or optimum_risk == _NOT_APPLICABLE:
+            target_met = _NOT_APPLICABLE
+        else:
+            # "Feasible" alone only says the optimiser did not fall back to its minimum-risk
+            # point; a locked frontier point or an older run can still sit above the target.
+            above = optimum_risk > float(target) + _TARGET_TOLERANCE_PP
+            target_met = "NO" if (seg in infeasible or above) else "yes"
         status, _ = _segment_status(flags.get(seg), _read_segment_stability(output_base, seg, suffix))
         out.append(
             {
@@ -3218,10 +3240,10 @@ def _build_decision_table(consolidated_df: pd.DataFrame, output_base, segments: 
                 "optimum_production": row.get("optimum_production"),
                 "production_delta": row.get("production_delta"),
                 "production_delta_pct": row.get("production_delta_pct"),
-                "actual_risk_pct": measured_risk(row, "actual"),
-                "optimum_risk_pct": measured_risk(row, "optimum"),
+                "actual_risk_pct": actual_risk,
+                "optimum_risk_pct": optimum_risk,
                 "risk_target_pct": float(target) if has_target else _NOT_APPLICABLE,
-                "target_met": ("NO" if seg in infeasible else "yes") if has_target else _NOT_APPLICABLE,
+                "target_met": target_met,
                 "status": status,
             }
         )
