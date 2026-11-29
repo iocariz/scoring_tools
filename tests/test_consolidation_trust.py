@@ -268,3 +268,131 @@ def test_kpi_rate_formatter_treats_nan_as_missing():
     assert _fmt_pct_or_na(0.0) == "0.0%"
     assert _fmt_pct_or_na(None) == "n/a"
     assert _fmt_pct_or_na(float("nan")) == "n/a"
+
+
+# ----------------- Executive Summary: the decision view management reads -----------------
+
+
+def _detail_row(seg, actual, optimum, swap_in, swap_out, actual_risk, optimum_risk, pile=1000.0, period="main"):
+    return {
+        "group": f"segment_{seg}",
+        "segments": seg,
+        "n_segments": 1,
+        "period": period,
+        "scenario": "base",
+        "actual_production": actual,
+        "optimum_production": optimum,
+        "production_delta": optimum - actual,
+        "production_delta_pct": 100.0 * (optimum - actual) / actual if actual else 0.0,
+        "swap_in_production": swap_in,
+        "swap_out_production": swap_out,
+        "actual_risk_pct": actual_risk,
+        "optimum_risk_pct": optimum_risk,
+        "risk_delta_pct": optimum_risk - actual_risk,
+        "actual_todu_amt_pile_h6": pile,
+        "optimum_todu_amt_pile_h6": pile,
+    }
+
+
+def _decision_portfolio(tmp_path):
+    """grow: optimised, gains; shrink: optimised, loses, target infeasible; base: baseline, no risk data."""
+    rows = [
+        _detail_row("grow", 100.0, 180.0, 90.0, 10.0, 2.0, 1.1),
+        _detail_row("shrink", 200.0, 110.0, 0.0, 90.0, 3.0, 1.4),
+        _detail_row("base", 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, pile=0.0),
+    ]
+    total = {**_detail_row("x", 350.0, 350.0, 90.0, 90.0, 2.5, 1.3), "group": "TOTAL", "segments": "grow, shrink, base"}
+    configs = {
+        "grow": "optimum_risk = 1.1",
+        "shrink": "optimum_risk = 1.2",
+        "base": "baseline_mode = true\noptimum_risk = 1.0",
+    }
+    for seg, body in configs.items():
+        (tmp_path / seg / "data").mkdir(parents=True)
+        (tmp_path / seg / "config_segment.toml").write_text(f"[preprocessing]\n{body}\n", encoding="utf-8")
+    pd.DataFrame({"Metric": ["Optimum selected"], "Feasible": [False]}).to_csv(
+        tmp_path / "shrink" / "data" / "risk_production_summary_table_base.csv", index=False
+    )
+    (tmp_path / "backtest").mkdir()
+    pd.DataFrame({"segment": ["grow"], "drift_flag": ["OK"]}).to_csv(
+        tmp_path / "backtest" / "backtest_consolidated_base.csv", index=False
+    )
+    return pd.DataFrame([*rows, total]), {seg: {} for seg in configs}
+
+
+def test_decision_table_puts_the_change_and_its_evidence_on_one_row(tmp_path):
+    from src.report.consolidation import _build_decision_table
+
+    df, segments = _decision_portfolio(tmp_path)
+
+    table = _build_decision_table(df, tmp_path, segments, "_base").set_index("group")
+
+    assert list(table.index) == ["shrink", "grow", "base"]  # largest move first; TOTAL is not a row
+    assert table.loc["grow", ["policy", "risk_target_pct", "target_met", "status"]].tolist() == [
+        "optimised",
+        1.1,
+        "yes",
+        "OK",
+    ]
+    assert table.loc["shrink", "target_met"] == "NO"  # the infeasible fallback is not a met target
+    assert table.loc["shrink", "status"] == "UNVERIFIED"  # no backtest row
+    assert table.loc["grow", "production_delta"] == 80.0 and table.loc["grow", "optimum_risk_pct"] == 1.1
+
+
+def test_decision_table_labels_baseline_and_unmeasurable_risk(tmp_path):
+    """A baseline segment is not an optimised one that happened not to move, and a segment with no
+    exposure has no risk — not a risk of 0.00%."""
+    from src.report.consolidation import _build_decision_table
+
+    df, segments = _decision_portfolio(tmp_path)
+
+    base = _build_decision_table(df, tmp_path, segments, "_base").set_index("group").loc["base"]
+
+    assert base["policy"] == "baseline (not optimised)"
+    assert base["risk_target_pct"] == "n/a" and base["target_met"] == "n/a"
+    assert base["actual_risk_pct"] == "n/a" and base["optimum_risk_pct"] == "n/a"
+
+
+def test_segment_moves_split_gains_from_reductions():
+    """ "Top Segment Opportunities" listed every segment — the ones that lose production and the
+    ones that do not move included."""
+    from src.report.consolidation import _build_segment_moves_df
+
+    df = pd.DataFrame(
+        [
+            _detail_row("grow", 100.0, 180.0, 90.0, 10.0, 2.0, 1.1),
+            _detail_row("grow_more", 100.0, 400.0, 300.0, 0.0, 2.0, 1.1),
+            _detail_row("shrink", 200.0, 120.0, 0.0, 80.0, 3.0, 1.4),
+            _detail_row("base", 50.0, 50.0, 0.0, 0.0, 1.0, 1.0),
+            _detail_row("mr_only", 10.0, 90.0, 80.0, 0.0, 1.0, 1.0, period="mr"),
+            {**_detail_row("x", 450.0, 750.0, 390.0, 90.0, 2.5, 1.3), "group": "TOTAL"},
+        ]
+    )
+
+    gains = _build_segment_moves_df(df, period="main", gains=True)
+    reductions = _build_segment_moves_df(df, period="main", gains=False)
+
+    assert gains["group"].tolist() == ["grow_more", "grow"]
+    assert reductions["group"].tolist() == ["shrink"]
+    assert "base" not in [*gains["group"], *reductions["group"]]
+
+
+def test_gross_moves_are_stated_next_to_a_net_that_hides_them():
+    """Net +0.0% with €20M in and €20M out is not "nothing changes"."""
+    from src.report.consolidation import _gross_moves_text
+
+    text = _gross_moves_text({"swap_in_production": 20.05e6, "swap_out_production": 19.98e6})
+
+    assert text == "+€20.1M newly accepted · −€20.0M no longer accepted"
+    assert _gross_moves_text({"swap_in_production": float("nan"), "swap_out_production": 1.0}) is None
+    assert _gross_moves_text({}) is None
+
+
+def test_recommendation_states_the_gross_moves(tmp_path):
+    df, segments = _decision_portfolio(tmp_path)
+    wb = Workbook()
+    _write_exec_recommendation(wb.active, 1, df, tmp_path, segments, "_base")
+    text = "\n".join(str(c.value) for rowcells in wb.active.iter_rows() for c in rowcells if c.value)
+
+    assert "+€0.0M newly accepted · −€0.0M no longer accepted" in text  # 90 in / 90 out, in millions
+    assert "net" in text
