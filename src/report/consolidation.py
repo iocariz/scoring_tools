@@ -2320,6 +2320,7 @@ _CURRENCY_COLS = {
     "Total Demand (€)",
 }
 _PCT_COLS = {
+    "risk_target_pct",
     "actual_risk_pct",
     "optimum_risk_pct",
     "swap_in_risk_pct",
@@ -2387,7 +2388,7 @@ _INTEGER_COLS = {
     "swap_out_h_num_h3",
     "swap_out_h_den_h3",
 }
-_TEXT_COLS = {"group", "period", "scenario", "segments", "Metric", "segment"}
+_TEXT_COLS = {"group", "period", "scenario", "segments", "Metric", "segment", "policy", "target_met", "status"}
 _DELTA_COLS = {"production_delta", "production_delta_pct", "risk_delta_pct"}
 _CUTOFF_FIXED_COLS = frozenset(
     {
@@ -2418,6 +2419,10 @@ _COLUMN_LABELS = {
     "production_delta": "Production Delta (€)",
     "production_delta_pct": "Production Delta (%)",
     "risk_delta_pct": "Risk Delta (%)",
+    "policy": "Policy",
+    "risk_target_pct": "Risk Target (%)",
+    "target_met": "Target Met",
+    "status": "Evidence Status",
     "swap_in_production": "Swap-In Production (€)",
     "swap_in_risk_pct": "Swap-In Risk (%)",
     "swap_out_production": "Swap-Out Production (€)",
@@ -3110,6 +3115,164 @@ def _prepare_export_df(source_df, cols):
     if "scenario" in export_df.columns:
         export_df["scenario"] = export_df["scenario"].astype(str).str.title()
     return export_df
+
+
+def _detail_segment_rows(source_df: pd.DataFrame, period: str) -> pd.DataFrame:
+    """Base-scenario rows of individual segments for *period* (no TOTAL, no supersegment rows)."""
+    if source_df.empty or not {"group", "period", "scenario"} <= set(source_df.columns):
+        return source_df.iloc[0:0]
+    group = source_df["group"].astype(str)
+    keep = (
+        (source_df["scenario"] == "base")
+        & (source_df["period"] == period)
+        & ~(group.eq("TOTAL") | group.str.startswith("supersegment_"))
+    )
+    return source_df.loc[keep]
+
+
+def _build_segment_moves_df(source_df: pd.DataFrame, *, period: str, gains: bool) -> pd.DataFrame:
+    """Segments whose production goes up (*gains*) or down under the proposed cutoffs, largest
+    move first. Segments that do not move — baseline ones included — are in neither list."""
+    rows = _detail_segment_rows(source_df, period)
+    if rows.empty or "production_delta" not in rows.columns:
+        return rows
+    delta = pd.to_numeric(rows["production_delta"], errors="coerce")
+    moved = rows.loc[delta > 0 if gains else delta < 0].sort_values("production_delta", ascending=not gains)
+    cols = [
+        "group",
+        "actual_production",
+        "optimum_production",
+        "production_delta",
+        "production_delta_pct",
+        "optimum_risk_pct",
+        "risk_delta_pct",
+    ]
+    moved = moved[[c for c in cols if c in moved.columns]].copy()
+    moved["group"] = moved["group"].map(_display_group_name)
+    return moved
+
+
+def _eur_millions(value: float) -> str:
+    return f"€{value / 1e6:,.1f}M"
+
+
+def _gross_moves_text(total_row, *, short: bool = False) -> str | None:
+    """Production newly accepted (swap-in) and no longer accepted (swap-out) behind a net change.
+
+    A net of +0.0% can sit on top of large moves in both directions; the headline has to say so.
+    """
+    swap_in, swap_out = total_row.get("swap_in_production"), total_row.get("swap_out_production")
+    if swap_in is None or swap_out is None or pd.isna(swap_in) or pd.isna(swap_out):
+        return None
+    if short:
+        return f"in +{_eur_millions(swap_in)} · out −{_eur_millions(swap_out)}"
+    return f"+{_eur_millions(swap_in)} newly accepted · −{_eur_millions(swap_out)} no longer accepted"
+
+
+_POLICY_OPTIMISED, _POLICY_BASELINE, _POLICY_FIXED = "optimised", "baseline (not optimised)", "fixed cutoffs"
+_POLICY_OPTIMISED_HRI, _POLICY_UNCHANGED = "optimised (HRI)", "no change"
+_NOT_APPLICABLE = "n/a"
+# Slack when comparing a proposed risk with its target (both are rounded percentages).
+_TARGET_TOLERANCE_PP = 1e-4
+
+
+def _build_decision_table(consolidated_df: pd.DataFrame, output_base, segments: dict, suffix: str) -> pd.DataFrame:
+    """One row per segment for the main period: what changes and whether to trust it.
+
+    Brings together what was spread over three sheets — production and risk before/after, the
+    risk target and whether it was met, and the evidence status (out-of-time backtest +
+    population stability). A baseline or fixed-cutoff segment is labelled as such rather than
+    shown as an optimised segment that did not move, and a risk that cannot be measured (no
+    exposure) reads "n/a", not 0.00%.
+    """
+    rows = _detail_segment_rows(consolidated_df, "main")
+    if rows.empty or "segments" not in rows.columns:
+        return pd.DataFrame()
+    infeasible = set(_infeasible_segments(output_base, segments, suffix))
+    flags = _backtest_flags_by_segment(_read_backtest_consolidated(output_base, suffix), segments)
+
+    def measured_risk(row, prefix: str, hri: bool):
+        rate_col, exposure_col = ("hri_pct", "h_den_h6") if hri else ("risk_pct", "todu_amt_pile_h6")
+        value, exposure = row.get(f"{prefix}_{rate_col}"), row.get(f"{prefix}_{exposure_col}")
+        unmeasured = value is None or pd.isna(value) or (exposure is not None and pd.notna(exposure) and exposure <= 0)
+        return _NOT_APPLICABLE if unmeasured else float(value)
+
+    def unchanged(row) -> bool:
+        moves = [row.get("production_delta"), row.get("swap_in_production"), row.get("swap_out_production")]
+        return all(value is not None and pd.notna(value) and abs(value) < 1e-9 for value in moves)
+
+    out = []
+    for _, row in rows.iterrows():
+        seg = str(row["segments"]).strip()
+        try:
+            prep = _read_segment_prep(output_base, seg) or {}
+        except Exception:
+            logger.warning(f"Decision table: could not read the saved config of '{seg}'", exc_info=True)
+            prep = {}
+        hri = prep.get("risk_indicator") == "hri_h6"
+        if prep.get("baseline_mode"):
+            policy = _POLICY_BASELINE
+        elif prep.get("fixed_cutoffs"):
+            policy = _POLICY_FIXED
+        elif unchanged(row):
+            # Nothing swapped in or out. A run started with --baseline lands here too: the CLI
+            # flag is not written to config_segment.toml, so it cannot be told from the config.
+            policy = _POLICY_UNCHANGED
+        else:
+            policy = _POLICY_OPTIMISED_HRI if hri else _POLICY_OPTIMISED
+        # Risk shown on the indicator the segment was optimised on, so it compares with the target.
+        actual_risk, optimum_risk = measured_risk(row, "actual", hri), measured_risk(row, "optimum", hri)
+        target = prep.get("optimum_hri") if hri else prep.get("optimum_risk")
+        has_target = policy in (_POLICY_OPTIMISED, _POLICY_OPTIMISED_HRI) and target is not None
+        if not has_target or optimum_risk == _NOT_APPLICABLE:
+            target_met = _NOT_APPLICABLE
+        else:
+            # "Feasible" alone only says the optimiser did not fall back to its minimum-risk
+            # point; a locked frontier point or an older run can still sit above the target.
+            above = optimum_risk > float(target) + _TARGET_TOLERANCE_PP
+            target_met = "NO" if (seg in infeasible or above) else "yes"
+        status, _ = _segment_status(flags.get(seg), _read_segment_stability(output_base, seg, suffix))
+        out.append(
+            {
+                "group": _display_group_name(row["group"]),
+                "policy": policy,
+                "actual_production": row.get("actual_production"),
+                "optimum_production": row.get("optimum_production"),
+                "production_delta": row.get("production_delta"),
+                "production_delta_pct": row.get("production_delta_pct"),
+                "actual_risk_pct": actual_risk,
+                "optimum_risk_pct": optimum_risk,
+                "risk_target_pct": float(target) if has_target else _NOT_APPLICABLE,
+                "target_met": target_met,
+                "status": status,
+            }
+        )
+    table = pd.DataFrame(out)
+    order = pd.to_numeric(table["production_delta"], errors="coerce").abs().sort_values(ascending=False).index
+    return table.loc[order].reset_index(drop=True)
+
+
+_STATUS_FILLS = {"OK": _CLR_GOOD_LIGHT, "WATCH": "FCF3CF", "REVIEW": _CLR_BAD_LIGHT}
+
+
+def _write_decision_table(ws, table: pd.DataFrame, start_row: int) -> int:
+    """Write the decision table and colour its status / target cells. Returns the next free row."""
+    next_row = _write_exec_table(
+        ws, table, start_row, "Decision by segment — main period, base scenario", n_table_cols=len(table.columns)
+    )
+    columns = list(table.columns)
+    status_col, target_col = columns.index("status") + 1, columns.index("target_met") + 1
+    for offset, (_, row) in enumerate(table.iterrows()):
+        excel_row = start_row + 2 + offset
+        fill = _STATUS_FILLS.get(row["status"], _CLR_UNVERIFIED)
+        ws.cell(row=excel_row, column=status_col).fill = PatternFill(
+            start_color=fill, end_color=fill, fill_type="solid"
+        )
+        if row["target_met"] == "NO":
+            ws.cell(row=excel_row, column=target_col).fill = PatternFill(
+                start_color=_CLR_BAD_LIGHT, end_color=_CLR_BAD_LIGHT, fill_type="solid"
+            )
+    return next_row
 
 
 def _build_top_movers_df(source_df, *, period: str) -> pd.DataFrame:
@@ -4799,9 +4962,11 @@ def _write_exec_recommendation(ws, start_row: int, consolidated_df, output_base,
     tr = _get_total_row(consolidated_df, "main")
     if tr is not None:
         ci = _ci_pct(tr, "risk_ci_lower", "risk_ci_upper") or ""
+        gross = _gross_moves_text(tr)
         lines.append(
             f"Recommended cutoffs change portfolio production {tr.get('production_delta_pct', 0):+.1f}% "
-            f"(€{tr.get('production_delta', 0):+,.0f}) at optimum risk {tr.get('optimum_risk_pct', 0):.2f}% {ci}."
+            f"(€{tr.get('production_delta', 0):+,.0f}) net at optimum risk {tr.get('optimum_risk_pct', 0):.2f}% {ci}."
+            + (f" Behind that net: {gross}. See 'Decision by segment' below." if gross else "")
         )
 
     bt = _read_backtest_consolidated(output_base, suffix)
@@ -5201,6 +5366,7 @@ def export_consolidated_excel(
                 f"€{pd_val:+,.0f}",
                 delta_str=f"{tr_main.get('production_delta_pct', 0):+.1f}%",
                 delta_positive=pd_val >= 0,
+                ci_str=_gross_moves_text(tr_main, short=True),
             )
             # Label
             ws_exec.cell(row=kpi_row, column=11).value = "MAIN PERIOD"
@@ -5321,6 +5487,14 @@ def export_consolidated_excel(
         except Exception:
             logger.warning("Could not write exec recommendation block", exc_info=True)
 
+        # --- Decision table: per segment, what changes and whether to trust it ---
+        try:
+            decision = _build_decision_table(consolidated_df, output_base, segments, "_base")
+            if not decision.empty:
+                next_row = _write_decision_table(ws_exec, decision, next_row)
+        except Exception:
+            logger.warning("Could not write the decision table", exc_info=True)
+
         # --- Main-period summary table ---
         exec_cols = [
             "group",
@@ -5384,17 +5558,13 @@ def export_consolidated_excel(
                 n_table_cols=len(total_overview_df.columns),
             )
 
-        main_top_movers = _build_top_movers_df(consolidated_df, period="main")
-        if not main_top_movers.empty:
-            next_row = _write_exec_table(
-                ws_exec, main_top_movers, next_row, "Top Segment Opportunities — Main Base Scenario"
-            )
-
-        mr_top_movers = _build_top_movers_df(consolidated_df, period="mr")
-        if not mr_top_movers.empty:
-            next_row = _write_exec_table(
-                ws_exec, mr_top_movers, next_row, "Top Segment Opportunities — MR Base Scenario"
-            )
+        # Gains and reductions apart: a single "opportunities" list also held every segment that
+        # loses production or does not move.
+        for period, period_label in (("main", "main period"), ("mr", "MR period")):
+            for gains, heading in ((True, "Segments that gain production"), (False, "Segments that reduce production")):
+                moves = _build_segment_moves_df(consolidated_df, period=period, gains=gains)
+                if not moves.empty:
+                    next_row = _write_exec_table(ws_exec, moves, next_row, f"{heading} — {period_label}, base scenario")
 
         # --- Acceptance grids per segment on a dedicated "Cutoff Grids" sheet ---
         cutoff_data: dict[str, pd.DataFrame] = {}
