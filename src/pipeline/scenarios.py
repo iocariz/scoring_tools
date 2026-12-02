@@ -600,7 +600,7 @@ def run_scenario_analysis(
     elapsed = time.perf_counter() - t0
     logger.info(
         f"[{segment}] Scenario {scenario_name} done | risk={current_risk} | "
-        f"main={n_months_main:g}mo MR={n_months_mr if n_months_mr is None else format(n_months_mr, 'g')}mo | {elapsed:.1f}s"
+        f"main={n_months_main}mo MR={n_months_mr}mo | {elapsed:.1f}s"
     )
 
     return cutoff_summary
