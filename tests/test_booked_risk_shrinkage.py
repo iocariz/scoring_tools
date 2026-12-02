@@ -260,3 +260,36 @@ class TestConfidenceIntervalOnTheShrunkBasis:
         from src.pipeline import scenarios
 
         assert inspect.getsource(scenarios.run_scenario_analysis).count("shrinkage=shrinkage") == 2
+
+    def test_unresampled_loans_reproduce_the_headline_numerators(self):
+        """The interval is only 'on the same basis' if the bootstrap, fed the original loans,
+        lands exactly on the shrunk numerators the optimiser read — annualisation included."""
+        from src.analysis.bootstrap import _ShrinkageBootstrapContext
+        from src.optimize.optimization_utils import CutoffSpec
+
+        loans, grid, mask, shrinkage = self._case()
+        annual_coef = 0.8
+        summary = (
+            loans.assign(n=1).groupby(VARIABLES, as_index=False)[["todu_30ever_h6", "todu_amt_pile_h6", "n"]].sum()
+        )
+        positions = [grid.cell_index[(row.v0, row.v1)] for row in summary.itertuples()]
+        headline = shrink_booked_cell_risk(
+            pd.DataFrame(
+                {
+                    "v0": summary.v0,
+                    "v1": summary.v1,
+                    NUM: summary.todu_30ever_h6 * annual_coef,
+                    DEN: summary.todu_amt_pile_h6 * annual_coef,
+                }
+            ),
+            summary.n,
+            pd.Series(shrinkage.model_rate[positions]),
+            prior_strength=shrinkage.prior_strength,
+        )
+        accepted = np.array([mask[p] == 1 for p in positions])
+
+        ctx = _ShrinkageBootstrapContext(shrinkage, grid, CutoffSpec.from_mask(mask, grid))
+        num, den = ctx.accepted_sums(ctx.with_positions(loans))
+
+        assert annual_coef * num == pytest.approx(headline[NUM][accepted].sum())
+        assert annual_coef * den == pytest.approx(headline[DEN][accepted].sum())
