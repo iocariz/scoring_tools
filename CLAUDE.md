@@ -134,6 +134,16 @@ uv run python generate_hri_deck.py --runs-dir output/exp_hri --segment exp-no-pr
 # b2 1.10%). I.e. the HRI comfort zone is STRICTER than the b2 one (neutral would be 0.96%), and the indicators rank cells alike
 # (Spearman 0.91). Out of time (MR, raw booked): A 0.99% b2 / 0.96% HRI, B 1.04% / 0.99% — no visible advantage for the HRI decision.
 
+# Equivalence by segment (deck slide 9, 10 slides in all): with two batches of EVERY segment under <runs-dir>/all_b2 and
+# <runs-dir>/all_hri (or --equivalence-runs B2_DIR HRI_DIR), each segment's b2 decision is valued on its HRI surface and its HRI is
+# the target that keeps today's exigency. HRI mode refuses the shared modelling supersegment, so both batches run on a copy of
+# segments.toml without `modelling_supersegment` (each segment trains its own model; b2 figures differ slightly from production).
+# 2026-12-02: the business confirmed the HRI comfort zone (0.91% vs b2 1.05%) is MEANT to be equivalent. It is not: the equivalent
+# HRI/b2 ratio by segment runs 0.86–0.99 (conso-known-no-premium 0.96, ab 0.90, cd 0.87, ef 0.99, pl-known-premium 0.93, precon
+# 0.86, pl-new 0.96) against the 0.87 the comfort zones imply, and it is always higher on the accepted book than on everything
+# booked (0.76–0.89) — a target set on the whole booked book is too strict for what is accepted. No single conversion factor exists:
+# set each segment's HRI target from its own b2 decision.
+
 # Tests
 uv run pytest tests/                                    # all tests
 uv run pytest tests/test_models.py -v                   # single file

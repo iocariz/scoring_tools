@@ -164,8 +164,46 @@ def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B") -> dict
             "only_b2": value_cells(surface[in_b2 & ~in_equal], "only_b2"),
             "only_hri": value_cells(surface[~in_b2 & in_equal], "only_hri"),
         },
+        "higher_is_safer": set(inv_vars or []),
         "rank_correlation": float(cell_b2.corr(cell_hri, method="spearman")),
         "booked_cells": len(booked),
         "mr_actual_hri_pct": _rate(mr["h_num_h6_boo"].sum(), mr["h_den_h6_boo"].sum(), 100),
         "mr_actual_b2_pct": _rate(mr["todu_30ever_h6_boo"].sum(), mr["todu_amt_pile_h6_boo"].sum(), 700),
     }
+
+
+def segment_equivalences(b2_dir: Path, hri_dir: Path) -> pd.DataFrame:
+    """For every optimised segment, the HRI of the decision its b2 target gives today.
+
+    *b2_dir* and *hri_dir* are two batch runs of the same segments, one optimised on b2 and one
+    on HRI. The b2 decision of each segment is valued on the HRI run's surface (see the module
+    docstring). That HRI is the target that keeps today's exigency: the two indicators are not
+    in a fixed proportion, so one conversion factor for every segment does not exist.
+    Baseline segments (no optimisation) and segments missing from either run are skipped.
+    """
+    rows = []
+    for seg_dir in sorted(p for p in b2_dir.iterdir() if (p / "config_segment.toml").exists()):
+        config = tomllib.loads((seg_dir / "config_segment.toml").read_text(encoding="utf-8"))
+        config = config.get("preprocessing", config)
+        accepted_path = seg_dir / "data" / "accepted_cells_base.csv"
+        surface_path = hri_dir / seg_dir.name / "data" / "data_summary_desagregado_base.csv"
+        if config.get("baseline_mode") or not accepted_path.exists() or not surface_path.exists():
+            continue
+        accepted, surface = pd.read_csv(accepted_path), pd.read_csv(surface_path)
+        decision = value_cells(surface[accepted_flags(surface, accepted, list(accepted.columns))], seg_dir.name)
+        booked_b2 = _rate(
+            surface["todu_30ever_h6_boo"].sum(), surface["todu_amt_pile_h6_boo"].sum(), 100 * B2_MULTIPLIER
+        )
+        booked_hri = _rate(surface["h_num_h6_boo"].sum(), surface["h_den_h6_boo"].sum(), 100)
+        rows.append(
+            {
+                "segment": seg_dir.name,
+                "target_b2": float(config["optimum_risk"]),
+                "production": decision.production,
+                "b2_pct": decision.b2_pct,
+                "hri_pct": decision.hri_pct,
+                "ratio": decision.hri_pct / decision.b2_pct,
+                "booked_ratio": booked_hri / booked_b2,
+            }
+        )
+    return pd.DataFrame(rows)
