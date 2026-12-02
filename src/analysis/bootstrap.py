@@ -81,6 +81,44 @@ class _RepescaBootstrapContext:
         )
 
 
+class _ShrinkageBootstrapContext:
+    """Booked risk of the accepted cells on the SHRUNK basis, for one resampled replicate.
+
+    With ``booked_risk_shrinkage_strength`` on, the headline's booked component is not the raw
+    outcome of the accepted loans but the shrunk cell surface. Resampling raw outcomes then
+    gives an interval that does not bracket the point (direct-pl-new, 2026-12: point 1.19%,
+    interval 0.83–0.99%, because the accepted cells hold no observed default).
+    """
+
+    POS_COL = "_shrink_cell_pos"
+
+    def __init__(self, shrinkage, grid: CellGrid, spec: "CutoffSpec") -> None:
+        self.shrinkage = shrinkage
+        self.grid = grid
+        self.n_cells = grid.n_cells
+        self.accepted = spec.classify(grid.cell_data[grid.variables]).to_numpy(dtype=bool)
+        self._lookup = pd.Series(
+            np.arange(self.n_cells), index=pd.MultiIndex.from_frame(grid.cell_data[grid.variables].astype(float))
+        )
+
+    def with_positions(self, loans: pd.DataFrame) -> pd.DataFrame:
+        """*loans* with each row's grid cell position (-1 outside the grid), computed once."""
+        keys = pd.MultiIndex.from_frame(loans[self.grid.variables].astype(float))
+        positions = self._lookup.reindex(keys).fillna(-1).to_numpy(dtype=np.int64)
+        return loans.assign(**{self.POS_COL: positions})
+
+    def accepted_sums(self, sample: pd.DataFrame) -> tuple[float, float]:
+        pos = sample[self.POS_COL].to_numpy(dtype=np.int64)
+        num = sample["todu_30ever_h6"].to_numpy(dtype=float)
+        den = sample["todu_amt_pile_h6"].to_numpy(dtype=float)
+        ok = (pos >= 0) & ~np.isnan(num) & ~np.isnan(den)  # joint completeness, as in the aggregation
+        cell_num = np.bincount(pos[ok], weights=num[ok], minlength=self.n_cells)
+        cell_den = np.bincount(pos[ok], weights=den[ok], minlength=self.n_cells)
+        cell_loans = np.bincount(pos[ok], minlength=self.n_cells)
+        shrunk = self.shrinkage.apply(cell_num, cell_den, cell_loans)
+        return float(shrunk[self.accepted].sum()), float(cell_den[self.accepted].sum())
+
+
 def _bootstrap_worker(
     df: pd.DataFrame,
     spec: "CutoffSpec",
@@ -89,6 +127,7 @@ def _bootstrap_worker(
     annual_coef: float = 1.0,
     repesca_production: float = 0.0,
     rep_ctx: "_RepescaBootstrapContext | None" = None,
+    shrink_ctx: "_ShrinkageBootstrapContext | None" = None,
 ) -> tuple[float, float, float]:
     """Worker function for bootstrap resampling.
 
@@ -130,6 +169,12 @@ def _bootstrap_worker(
 
     risk_booked = calculate_b2_ever_h6(risk_num, risk_den, multiplier=multiplier, as_percentage=False, decimals=6)
 
+    if shrink_ctx is not None:
+        # Headline basis under booked-risk shrinkage: the replicate re-estimates the shrunk
+        # surface from ALL its resampled loans, then reads the accepted cells. `risk_booked`
+        # above stays on raw outcomes (the realized basis).
+        risk_num, risk_den = shrink_ctx.accepted_sums(sample)
+
     if rep_ctx is not None:
         rep_rng = np.random.RandomState(None if random_state is None else (random_state + 7919) % (2**31 - 1))
         rep_prod, rep_num, rep_den = rep_ctx.resample(rep_rng)
@@ -146,7 +191,11 @@ def _bootstrap_worker(
         )
     else:
         production = (production_booked * annual_coef) + repesca_production
-        risk_blended = float("nan")
+        risk_blended = (
+            calculate_b2_ever_h6(risk_num, risk_den, multiplier=multiplier, as_percentage=False, decimals=6)
+            if shrink_ctx is not None
+            else float("nan")
+        )
 
     return production, float(risk_blended), float(risk_booked)
 
@@ -167,9 +216,13 @@ def calculate_bootstrap_intervals(
     spec: "CutoffSpec | None" = None,
     rejected_loans: pd.DataFrame | None = None,
     rep_cells: pd.DataFrame | None = None,
+    shrinkage: object | None = None,
 ) -> dict[str, float | str]:
     """
     Calculate confidence intervals for Risk and Production using bootstrap resampling.
+
+    *shrinkage* (a ``CellShrinkage``, with *grid*) puts the booked component of ``risk_ci_*``
+    on the shrunk basis of the headline; ``risk_booked_ci_*`` stays on raw outcomes.
 
     Two call styles are supported (todo #65):
       1. Pass a pre-built ``spec: CutoffSpec`` (preferred).
@@ -262,6 +315,16 @@ def calculate_bootstrap_intervals(
             )
             rep_ctx = None
 
+    shrink_ctx: _ShrinkageBootstrapContext | None = None
+    if shrinkage is not None:
+        if isinstance(grid, CellGrid):
+            shrink_ctx = _ShrinkageBootstrapContext(shrinkage, grid, spec)
+            data_booked = shrink_ctx.with_positions(data_booked)
+        else:
+            logger.warning(
+                "Bootstrap CI: booked-risk shrinkage needs the cell grid — the risk CI stays on raw outcomes."
+            )
+
     # Generate per-iteration seeds for reproducibility
     if random_state is not None:
         rng = np.random.RandomState(random_state)
@@ -281,6 +344,7 @@ def calculate_bootstrap_intervals(
             annual_coef=annual_coef,
             repesca_production=repesca_production,
             rep_ctx=rep_ctx,
+            shrink_ctx=shrink_ctx,
         )
         for seed in seeds
     )
@@ -299,7 +363,11 @@ def calculate_bootstrap_intervals(
     booked_upper = np.nanpercentile(risks_booked, upper_p)
 
     if rep_ctx is not None:
-        risk_basis = "blended_booked_plus_ri"
+        risk_basis = "blended_shrunk_booked_plus_ri" if shrink_ctx is not None else "blended_booked_plus_ri"
+        risk_lower = np.nanpercentile(risks_blended, lower_p)
+        risk_upper = np.nanpercentile(risks_blended, upper_p)
+    elif shrink_ctx is not None:
+        risk_basis = "shrunk_booked"
         risk_lower = np.nanpercentile(risks_blended, lower_p)
         risk_upper = np.nanpercentile(risks_blended, upper_p)
     else:

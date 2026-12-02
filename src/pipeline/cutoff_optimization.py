@@ -53,7 +53,7 @@ class OptimizationResult:
         yield self.floor_fixed_cells
 
 
-def _booked_shrinkage_strength(settings: PreprocessingSettings) -> float:
+def _booked_shrinkage_strength(settings: PreprocessingSettings, quiet: bool = False) -> float:
     """The shrinkage strength this run applies to the booked b2 surface (0 = none).
 
     It only touches the b2 pair, so on an HRI-optimised run it would move the displayed b2 of
@@ -66,12 +66,14 @@ def _booked_shrinkage_strength(settings: PreprocessingSettings) -> float:
         return 0.0
     segment = settings.segment_filter
     if settings.risk_indicator != "b2_ever_h6":
+        if quiet:
+            return 0.0
         logger.warning(
             f"[{segment}] booked_risk_shrinkage_strength is ignored: it applies to b2 only and this run "
             f"optimises {settings.risk_indicator}."
         )
         return 0.0
-    if settings.mr_reoptimize_cutoffs and not settings.fixed_cutoffs:
+    if settings.mr_reoptimize_cutoffs and not settings.fixed_cutoffs and not quiet:
         logger.warning(
             f"[{segment}] booked_risk_shrinkage_strength shrinks the main period only: the MR re-optimisation "
             "(mr_reoptimize_cutoffs=true) still selects on raw booked risk, so main and MR cutoffs are on "

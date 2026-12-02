@@ -121,8 +121,12 @@ def selection_aware_bootstrap(
     n_bootstraps: int = DEFAULT_N_BOOTSTRAPS,
     confidence_level: float = 0.95,
     random_state: int | None = 42,
+    shrinkage: object | None = None,
 ) -> SelectionBootstrapResult | None:
     """Bootstrap the optimized headline INCLUDING the selection step.
+
+    *shrinkage* (a ``CellShrinkage`` over *grid*) re-applies the run's booked-risk shrinkage to
+    every replicate's cell sums, so re-selection happens on the surface the optimiser read.
 
     Returns ``None`` when the inputs cannot support the analysis (no masks, no
     booked rows mapping into the grid) — callers degrade gracefully.
@@ -157,6 +161,7 @@ def selection_aware_bootstrap(
     _complete = ~np.isnan(_num_raw) & ~np.isnan(_den_raw)
     loan_num = np.where(_complete, _num_raw, 0.0)
     loan_den = np.where(_complete, _den_raw, 0.0)
+    loan_complete = _complete.astype(float)
     n_loans = len(loan_cell)
 
     # --- repesca component over ALL cells (selection varies per replicate) ---
@@ -210,6 +215,10 @@ def selection_aware_bootstrap(
                 ratio = np.where(scalable, resampled / base_amt, 1.0)
             else:
                 ratio = np.ones(n_cells)
+        if shrinkage is not None:
+            weights = loan_complete if idx is None else loan_complete[idx]
+            cells = loan_cell if idx is None else loan_cell[idx]
+            b_num = shrinkage.apply(b_num, b_den, np.bincount(cells, weights=weights, minlength=n_cells))
         prod_vec = annual_coef * b_oa + rep_oa * ratio
         num_vec = annual_coef * b_num + rep_num * ratio
         den_vec = annual_coef * b_den + rep_den * ratio
