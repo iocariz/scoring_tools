@@ -16,7 +16,7 @@ efx_bins = [-inf, 2.0, 7.0, 11.0, 16.0, 22.0, 27.0, 33.0, 38.0, 43.0, 47.0, 51.0
 date_ini_book_obs = "2024-08-01"
 date_fin_book_obs = "2025-07-01"
 date_ini_book_obs_mr = "2025-08-01"
-date_fin_book_obs_mr = "2026-07-01"
+date_fin_book_obs_mr = "2026-10-01"
 
 cutoff_ordering_mode = "bottom_up"
 
