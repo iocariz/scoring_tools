@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from src.studies.hri.comparison import EQUAL_LEVEL_TOLERANCE, compare, equal_level_point, value_cells
+from src.studies.hri.comparison import compare, descending_variables, solve_hri_at_level, value_cells
 
 VARIABLES = ["new_efx_clus", "sc_octroi_new_clus", "income_bin"]
 
@@ -46,23 +46,18 @@ def _write_run(
     surface.to_csv(data / "data_summary_desagregado_base.csv", index=False)
     surface.to_csv(data / "data_summary_desagregado_mr_base.csv", index=False)
     surface[surface["new_efx_clus"].isin(accepted_efx)][VARIABLES].to_csv(data / "accepted_cells_base.csv", index=False)
-    (root / run / "seg" / "config_segment.toml").write_text(f"[preprocessing]\n{config}\n", encoding="utf-8")
+    directions = "[preprocessing.directions]\nnew_efx_clus = -1\nsc_octroi_new_clus = -1\nincome_bin = -1\n"
+    (root / run / "seg" / "config_segment.toml").write_text(
+        f"[preprocessing]\n{config}\n{directions}", encoding="utf-8"
+    )
     if frontier is not None:
         frontier.to_csv(data / "efficient_frontier_base.csv", index=False)
 
 
 @pytest.fixture
 def runs(tmp_path: Path) -> Path:
-    frontier = pd.DataFrame(
-        {
-            "oa_amt_h0": [65.0, 98.0, 109.0, 120.0],
-            "b2_ever_h6": [0.7, 0.86, 1.2, 1.7],
-            "hri_h6": [0.8, 0.875, 0.89, 1.7],
-        }
-    )
     _write_run(tmp_path, "A", [4, 3], "optimum_risk = 1.05")
     _write_run(tmp_path, "B", [4], 'optimum_risk = 1.05\nrisk_indicator = "hri_h6"\noptimum_hri = 0.85')
-    _write_run(tmp_path, "C2", [4, 3], "optimum_risk = 1.05\noptimum_hri = 0.9", frontier)
     return tmp_path
 
 
@@ -74,14 +69,21 @@ def test_value_cells_reads_both_indicators_on_their_own_scale():
     assert decision.hri_pct == pytest.approx(100 * 7 / 800)  # no multiplier
 
 
-def test_equal_level_point_is_the_most_productive_at_that_level():
-    frontier = pd.DataFrame(
-        {"oa_amt_h0": [80.0, 96.0, 99.0], "b2_ever_h6": [1.0, 1.1, 1.2], "hri_h6": [0.90, 0.9651, 0.99]}
-    )
+def test_directions_give_the_monotone_variables_or_nothing():
+    config = {"directions": {"new_efx_clus": -1, "sc_octroi_new_clus": 1}}
 
-    assert equal_level_point(frontier, 0.964)["oa_amt_h0"] == 96.0  # 0.9651 is within the tolerance of 0.964
-    assert 0.964 * (1 + EQUAL_LEVEL_TOLERANCE) >= 0.9651
-    assert equal_level_point(frontier, 0.5) is None
+    assert descending_variables(config, ["new_efx_clus", "sc_octroi_new_clus"]) == ["new_efx_clus"]
+    assert descending_variables(config, VARIABLES) is None  # income_bin is inferred by the pipeline
+
+
+def test_hri_optimum_at_a_level_respects_it_and_the_monotonicity():
+    surface = _surface()
+
+    flags = solve_hri_at_level(surface, VARIABLES, VARIABLES, hri_level=0.9)
+
+    chosen = value_cells(surface[flags])
+    assert chosen.hri_pct <= 0.9 + 1e-9
+    assert set(surface.loc[flags, "new_efx_clus"]) == {4, 3, 2}  # 0.889%; the last bin would take it to 1.7%
 
 
 def test_compare_values_every_decision_on_the_same_surface(runs: Path):
@@ -91,7 +93,8 @@ def test_compare_values_every_decision_on_the_same_surface(runs: Path):
     assert r["b2"].cells == 2 and r["hri"].cells == 1
     assert r["hri"].production < r["b2"].production
     assert r["groups"]["both"].cells == 1 and r["groups"]["only_b2"].cells == 1 and r["groups"]["only_hri"].cells == 0
-    assert r["equal"]["production"] == 98.0  # the frontier point at the b2 decision's HRI (0.875)
+    assert r["equal"].production == pytest.approx(98.0)  # HRI-optimal at the b2 decision's own HRI (0.875%)
+    assert r["equal"].hri_pct <= r["b2"].hri_pct + 1e-9
     assert r["b2"].mr_hri_pct == pytest.approx(r["b2"].hri_pct)  # the synthetic MR cohort is the same data
     assert -1 <= r["rank_correlation"] <= 1
 

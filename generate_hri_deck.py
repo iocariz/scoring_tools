@@ -1,8 +1,8 @@
 """Deck de la comparación de decisiones con b2_ever_h6 y con HRI (en castellano).
 
-Lee tres ejecuciones del pipeline sobre la misma población —optimizada por b2, por HRI a su
-zona de confort y por HRI con paso fino— y monta un ``.pptx``. La lógica está en
-:mod:`src.studies.hri`.
+Lee dos ejecuciones del pipeline sobre la misma población —optimizada por b2 y por HRI, cada
+una a su zona de confort— y monta un ``.pptx``. La tercera decisión (HRI a la misma exigencia
+que la de b2) se resuelve al generar el deck. La lógica está en :mod:`src.studies.hri`.
 
 Uso:
     uv run python generate_hri_deck.py --runs-dir output/exp_hri --segment exp-no-premium
@@ -21,14 +21,14 @@ from src.studies.hri.deck import build
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--runs-dir", default="output/exp_hri", help="carpeta con las ejecuciones A, B y C2")
+    p.add_argument("--runs-dir", default="output/exp_hri", help="carpeta con las ejecuciones A (b2) y B (HRI)")
     p.add_argument("--segment", default="exp-no-premium")
     p.add_argument("--population", default="PL conocidos no premium")
     p.add_argument("--period", default="originación ago 2024 - jul 2025")
     p.add_argument("--output", default="output/hri_deck/HRI_vs_b2_no_premium.pptx")
     args = p.parse_args(argv)
     runs_dir = Path(args.runs_dir)
-    missing = [run for run in ("A", "B", "C2") if not (runs_dir / run / args.segment / "data").is_dir()]
+    missing = [run for run in ("A", "B") if not (runs_dir / run / args.segment / "data").is_dir()]
     if missing:
         logger.error(f"Faltan las ejecuciones {missing} en {runs_dir}/<ejecución>/{args.segment}/data")
         return 1

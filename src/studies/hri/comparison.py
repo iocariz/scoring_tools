@@ -1,12 +1,16 @@
 """What changes in the cutoff decision if HRI replaces b2_ever_h6 as the risk indicator.
 
-Reads three completed pipeline runs on the SAME population (the experiment of 2026-12-02 on the
+Reads two completed pipeline runs on the SAME population (the experiment of 2026-12-02 on the
 pooled PL known no-premium segments):
 
 - ``b2``: optimised on b2 at its comfort-zone target;
-- ``hri``: optimised on HRI at its comfort-zone target;
-- ``hri_equal``: optimised on HRI with a fine risk step, whose frontier gives the HRI-optimal
-  decision at the level of exigency of the b2 decision.
+- ``hri``: optimised on HRI at its comfort-zone target.
+
+A third decision isolates the effect of the indicator from the effect of its target: the
+HRI-optimal decision at EXACTLY the HRI of the b2 decision. It is solved here with the
+pipeline's MILP on the common surface. Reading it off a third run's saved frontier does not
+work: that frontier is thinned to a few hundred points and skipped the level needed (the
+nearest saved point was 0.001 pp looser and overstated the effect).
 
 Every decision is evaluated on ONE surface, the cell summary of the ``hri`` run: it is the only
 one where both indicators are shrunk (``booked_risk_shrinkage_strength``) and the rejected
@@ -24,9 +28,6 @@ import numpy as np
 import pandas as pd
 
 B2_MULTIPLIER = 7.0
-#: How far above the b2 decision's HRI a frontier point may sit and still count as "the same
-#: level of exigency". The frontier is a set of discrete points, not a curve.
-EQUAL_LEVEL_TOLERANCE = 0.002
 
 
 @dataclass(frozen=True)
@@ -78,14 +79,34 @@ def _with_out_of_time(decision: Decision, mr_cells: pd.DataFrame) -> Decision:
     )
 
 
-def equal_level_point(frontier: pd.DataFrame, hri_level: float) -> pd.Series | None:
-    """The most productive HRI-frontier point at (within tolerance of) *hri_level*."""
-    reachable = frontier[frontier["hri_h6"] <= hri_level * (1 + EQUAL_LEVEL_TOLERANCE)]
-    return None if reachable.empty else reachable.loc[reachable["oa_amt_h0"].idxmax()]
+def descending_variables(config: dict, variables: list[str]) -> list[str] | None:
+    """Variables whose higher bin is safer, from the run's explicit ``directions``.
+
+    ``None`` when a direction is not explicit: the pipeline then infers it from the data, and
+    the monotonicity of the run cannot be rebuilt from its config alone.
+    """
+    directions = config.get("directions", {})
+    if any(directions.get(v) not in (-1, 1) for v in variables):
+        return None
+    return [v for v in variables if directions[v] == -1]
 
 
-def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B", hri_equal: str = "C2") -> dict:
-    """Everything the deck quotes, computed from the three run directories."""
+def solve_hri_at_level(
+    surface: pd.DataFrame, variables: list[str], inv_vars: list[str], hri_level: float
+) -> np.ndarray | None:
+    """Accepted flags (aligned with *surface*) of the HRI-optimal decision with HRI <= *hri_level*."""
+    from src.optimize.optimization_utils import CellGrid, milp_solve_cutoffs
+
+    grid = CellGrid.from_summary(surface, variables)
+    mask = milp_solve_cutoffs(grid, hri_level, inv_vars, 1.0, risk_num_col="h_num_h6", risk_den_col="h_den_h6")
+    if mask is None:
+        return None
+    accepted = grid.cell_data.loc[np.asarray(mask) == 1, variables]
+    return accepted_flags(surface, accepted, variables)
+
+
+def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B") -> dict:
+    """Everything the deck quotes, computed from the two run directories."""
 
     def data(run: str) -> Path:
         return runs_dir / run / segment / "data"
@@ -99,11 +120,21 @@ def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B", hri_equ
 
     d_b2 = _with_out_of_time(value_cells(surface[in_b2], "b2"), mr[accepted_flags(mr, accepted_b2, variables)])
     d_hri = _with_out_of_time(value_cells(surface[in_hri], "hri"), mr[accepted_flags(mr, accepted_hri, variables)])
-    point = equal_level_point(pd.read_csv(data(hri_equal) / "efficient_frontier_base.csv"), d_b2.hri_pct)
+
+    def config(run: str) -> dict:
+        raw = tomllib.loads((runs_dir / run / segment / "config_segment.toml").read_text(encoding="utf-8"))
+        return raw.get("preprocessing", raw)
+
+    # Same exigency as the b2 decision, chosen with HRI: the indicator's effect on its own.
+    inv_vars = descending_variables(config(hri), variables)
+    in_equal = None if inv_vars is None else solve_hri_at_level(surface, variables, inv_vars, d_b2.hri_pct)
+    d_equal = None
+    if in_equal is not None:
+        mr_equal = mr[accepted_flags(mr, surface.loc[in_equal, variables], variables)]
+        d_equal = _with_out_of_time(value_cells(surface[in_equal], "hri_equal"), mr_equal)
 
     def target(run: str, key: str) -> float:
-        config = tomllib.loads((runs_dir / run / segment / "config_segment.toml").read_text(encoding="utf-8"))
-        return float(config.get("preprocessing", config)[key])
+        return float(config(run)[key])
 
     booked = surface[(surface["todu_amt_pile_h6_boo"] > 0) & (surface["h_den_h6_boo"] > 0)]
     cell_b2 = booked["todu_30ever_h6_boo"] / booked["todu_amt_pile_h6_boo"]
@@ -117,13 +148,7 @@ def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B", hri_equ
         "actual_production": float(surface["oa_amt_h0_boo"].sum()),
         "b2": d_b2,
         "hri": d_hri,
-        "equal": None
-        if point is None
-        else {
-            "production": float(point["oa_amt_h0"]),
-            "b2_pct": float(point["b2_ever_h6"]),
-            "hri_pct": float(point["hri_h6"]),
-        },
+        "equal": d_equal,
         "target_b2": target(b2, "optimum_risk"),
         "target_hri": target(hri, "optimum_hri"),
         "groups": {

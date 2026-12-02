@@ -122,13 +122,17 @@ uv run python scripts/check_apple_email.py           # the e-mail draft is hand-
 
 # b2 vs HRI — how the cutoff decision changes if HRI replaces b2 as the risk indicator (standalone)
 uv run python generate_hri_deck.py --runs-dir output/exp_hri --segment exp-no-premium   # 8-slide .pptx IN SPANISH -> output/hri_deck/HRI_vs_b2_no_premium.pptx (gitignored)
-# Reads three completed runs of the SAME population under <runs-dir>/{A,B,C2}/<segment>: A optimised on b2 at its target, B on HRI
-# (risk_indicator="hri_h6") at its target, C2 on HRI with a fine risk_step (its frontier gives the HRI-optimal point at A's level).
+# Reads two completed runs of the SAME population under <runs-dir>/{A,B}/<segment>: A optimised on b2 at its target, B on HRI
+# (risk_indicator="hri_h6") at its target. A third decision — HRI-optimal at EXACTLY A's HRI, i.e. the indicator's effect at equal
+# exigency — is solved when the deck is built (pipeline MILP on the common surface; needs explicit `directions` in the run config).
+# Do NOT read it off a run's efficient_frontier_base.csv: the saved frontier is thinned to ~300 points and skipped that level even
+# with risk_step = 0.001 (the nearest saved point was 0.001 pp looser and overstated the effect: +3.4% instead of +3.3%).
 # Every decision is valued on B's cell surface, the only one with both indicators shrunk and a modelled HRI on the rejected demand —
 # a b2-optimised run's own HRI column (raw booked cells, no swap-in HRI) is NOT comparable. Logic in src/studies/hri/.
 # Experiment of 2026-12-02 (pooled PL known no-premium, comfort zones b2 1.05% / HRI 0.91%, shrinkage k=25 on both indicators):
-# b2 decision €92.8M with HRI 0.96%; HRI decision €85.0M (−8.4%) with b2 1.05%; at equal exigency HRI ordering gives €96.0M (+3.4%).
-# I.e. the HRI comfort zone is STRICTER than the b2 one (neutral would be 0.96%), and the indicators rank cells alike (Spearman 0.91).
+# b2 decision €92.8M with HRI 0.964%; HRI decision €85.0M (−8.4%) with b2 1.05%; at equal exigency HRI ordering gives €95.9M (+3.3%,
+# b2 1.10%). I.e. the HRI comfort zone is STRICTER than the b2 one (neutral would be 0.96%), and the indicators rank cells alike
+# (Spearman 0.91). Out of time (MR, raw booked): A 0.99% b2 / 0.96% HRI, B 1.04% / 0.99% — no visible advantage for the HRI decision.
 
 # Tests
 uv run pytest tests/                                    # all tests

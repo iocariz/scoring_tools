@@ -57,7 +57,7 @@ def chart_production(r: dict) -> plt.Figure:
         (f"HRI ≤ {es(r['target_hri'], 2)} %\n(zona de confort)", hri.production, PROPOSED),
     ]
     if equal:
-        bars.append((f"HRI ≤ {es(equal['hri_pct'], 2)} %\n(misma exigencia que hoy)", equal["production"], "#85C1E9"))
+        bars.append((f"HRI ≤ {es(b2.hri_pct, 3)} %\n(misma exigencia que hoy)", equal.production, "#85C1E9"))
     fig, ax = plt.subplots(figsize=(7.4, 4.2))
     top = max(v for _, v, _ in bars) / 1e6
     for i, (_label, value, color) in enumerate(bars):
@@ -84,7 +84,7 @@ def chart_production(r: dict) -> plt.Figure:
 
 def chart_bridge(r: dict) -> plt.Figure:
     """Del b2 al HRI en dos pasos: ordenar distinto y exigir más."""
-    b2, hri, equal = r["b2"].production / 1e6, r["hri"].production / 1e6, r["equal"]["production"] / 1e6
+    b2, hri, equal = r["b2"].production / 1e6, r["hri"].production / 1e6, r["equal"].production / 1e6
     fig, ax = plt.subplots(figsize=(7.4, 4.2))
     steps = [
         ("decisión de hoy\n(b2)", 0.0, b2, CURRENT),
@@ -257,8 +257,8 @@ def slide_summary(prs, r: dict, period: str) -> None:
             "El indicador en sí cambia poco.",
             f"Los dos ordenan las celdas casi igual (correlación de rangos {es(r['rank_correlation'], 2)}). "
             + (
-                f"A igual exigencia, optimizar con HRI da {meur(equal['production'])} ({delta_pct(equal['production'], b2.production)}), "
-                f"con un b2 de {es(equal['b2_pct'], 2)} %."
+                f"A igual exigencia, optimizar con HRI da {meur(equal.production)} ({delta_pct(equal.production, b2.production)}), "
+                f"con un b2 de {es(equal.b2_pct, 2)} %."
                 if equal
                 else ""
             ),
@@ -283,7 +283,12 @@ def slide_design(prs, r: dict, period: str, population: str) -> None:
     ]
     if equal:
         rows.append(
-            ["C", "HRI", f"{es(equal['hri_pct'], 2)} %", "Solo el efecto de ordenar distinto, a igual exigencia que A"]
+            [
+                "C",
+                "HRI",
+                f"{es(r['b2'].hri_pct, 3)} %",
+                "Solo el efecto de ordenar distinto: el HRI exacto de la decisión A",
+            ]
         )
     bottom = _table(
         slide, MARGIN, y + Inches(0.1), W - 2 * MARGIN, rows, col_w=[1.2, 2.6, 1.4, 6.0], row_h=0.4, font_pt=12
@@ -302,7 +307,8 @@ def slide_design(prs, r: dict, period: str, population: str) -> None:
             (
                 "Misma base para las tres.",
                 "Mismos datos, mismos tramos de score y el mismo suavizado de las celdas con pocos contratos, aplicado a los dos "
-                "indicadores. Las tres decisiones se valoran sobre una única superficie de riesgo.",
+                "indicadores. Las tres decisiones se valoran sobre una única superficie de riesgo. La C se obtiene resolviendo "
+                "la optimización con HRI al nivel exacto de la decisión A.",
             ),
             (
                 "Cada decisión se mide con los dos indicadores.",
@@ -346,11 +352,11 @@ def slide_results(prs, r: dict, img: Path, period: str) -> None:
     if equal:
         rows.append(
             [
-                f"C · HRI ≤ {es(equal['hri_pct'], 2)} %",
-                meur(equal["production"]),
-                es(equal["b2_pct"], 2, " %"),
-                es(equal["hri_pct"], 2, " %"),
-                "—",
+                f"C · HRI ≤ {es(b2.hri_pct, 3)} %",
+                meur(equal.production),
+                es(equal.b2_pct, 2, " %"),
+                es(equal.hri_pct, 2, " %"),
+                str(equal.cells),
             ]
         )
     bottom = _table(slide, x2, y + Inches(0.1), w2, rows, col_w=[2.5, 1.5, 1.0, 1.0, 0.9], row_h=0.4, font_pt=11.5)
@@ -389,13 +395,13 @@ def slide_bridge(prs, r: dict, img: Path, period: str) -> None:
         [
             (
                 "Paso 1 · Ordenar por HRI.",
-                f"Con la misma exigencia que hoy (HRI de {es(equal['hri_pct'], 2)} %), elegir las celdas con el HRI da "
-                f"{delta_pct(equal['production'], b2.production)} de producción. A cambio el b2 sube a {es(equal['b2_pct'], 2)} %.",
+                f"Con la misma exigencia que hoy (el HRI de la decisión A, {es(b2.hri_pct, 3)} %), elegir las celdas con el HRI da "
+                f"{delta_pct(equal.production, b2.production)} de producción. A cambio el b2 sube a {es(equal.b2_pct, 2)} %.",
             ),
             (
                 "Paso 2 · Exigir más.",
-                f"Bajar el objetivo de {es(equal['hri_pct'], 2)} % a {es(r['target_hri'], 2)} % quita "
-                f"{meur(equal['production'] - hri.production)} ({delta_pct(hri.production, equal['production'])}).",
+                f"Bajar el objetivo de {es(b2.hri_pct, 3)} % a {es(r['target_hri'], 2)} % quita "
+                f"{meur(equal.production - hri.production)} ({delta_pct(hri.production, equal.production)}).",
             ),
             (
                 "Resultado.",
