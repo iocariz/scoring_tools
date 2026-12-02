@@ -268,3 +268,19 @@ class TestExtractionNextStep:
         from generate_apple_deck import extraction_step
 
         assert extraction_step("Oct 2026", {}).startswith("Refresh Online through Oct 2026")
+
+
+class TestRiskVerdictOnTheChart:
+    """The executive summary chart said 'less risk' beside a text that says 'similar, not lower'."""
+
+    def test_small_change_reads_as_similar(self):
+        from src.studies.apple.deck_charts import risk_verdict
+
+        assert risk_verdict(3.74, 3.52) == "similar risk"
+        assert risk_verdict(3.74, 3.90) == "similar risk"
+
+    def test_large_change_keeps_its_direction(self):
+        from src.studies.apple.deck_charts import risk_verdict
+
+        assert risk_verdict(4.0, 3.0) == "less risk"
+        assert risk_verdict(3.0, 4.0) == "more risk"

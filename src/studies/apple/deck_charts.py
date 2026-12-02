@@ -275,7 +275,7 @@ def chart_stores_swap(grid: pd.DataFrame, compact: bool = False) -> plt.Figure:
     # Verdicts are computed: a fixed text would lie as soon as the data changed sign.
     panels = [
         (f"{SYSTEM_APPROVAL} (% of € demand)", ta0, ta1, "higher approval" if ta1 >= ta0 else "lower approval"),
-        ("Imputed risk (%)", r0, r1, "less risk" if r1 <= r0 else "more risk"),
+        ("Imputed risk (%)", r0, r1, risk_verdict(r0, r1)),
     ]
     figsize = (6.8, 3.2) if compact else (10.5, 4.4)
     fig, axes = plt.subplots(1, 2, figsize=figsize)
@@ -506,6 +506,19 @@ def chart_scenario_frontier(ladder: pd.DataFrame, picks: pd.DataFrame) -> plt.Fi
 # --------------------------------------------------------------------------- #
 # 5. Seasonality — why a month is not a month
 # --------------------------------------------------------------------------- #
+#: Relative change in imputed risk under which the chart says "similar risk". The fall in
+#: store risk under the grid rests on the weakest bins of the curve, and the deck's message
+#: is "similar, not lower": a "less risk" label on the chart contradicted the text beside it.
+SIMILAR_RISK_TOLERANCE = 0.10
+
+
+def risk_verdict(before: float, after: float) -> str:
+    """Label for a change in imputed risk: similar within the tolerance, else less / more."""
+    if before > 0 and abs(after - before) / before <= SIMILAR_RISK_TOLERANCE:
+        return "similar risk"
+    return "less risk" if after <= before else "more risk"
+
+
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 

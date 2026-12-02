@@ -345,8 +345,8 @@ def slide_title(prs, online, stores, today: str) -> None:
         Inches(8.6),
         Inches(1.2),
         "Applying the Apple Online grid to Apple Stores raises system approval at a similar level of risk. "
-        "Store risk is still an estimate, but its level is now anchored to the delinquency stores have "
-        "actually had: the only assumption left is that the score ranks the same way, not how much risk there is.",
+        "Store risk is an estimate. Its level is calibrated to the delinquency stores have actually had; "
+        "what remains assumed is that the score ranks store customers as it ranks online ones.",
         size=15,
         color=MUTED,
         spacing=1.25,
@@ -421,19 +421,18 @@ def slide_exec(prs, online, stores, picks, stores_img: Path, meta: dict, facts: 
         [
             (
                 "Store risk:",
-                "curve shape taken from e-commerce; level anchored to stores' realized "
-                f"{ac.num(meta['riesgo_tienda_realizado_pct'], 2, '%')}. Not a measurement.",
+                "estimated, not measured. Risk by score comes from e-commerce; the level is set to stores' "
+                f"realized {ac.num(meta['riesgo_tienda_realizado_pct'], 2, '%')}.",
             ),
             (
                 "Window:",
-                f"{facts['online_months']} months of mature originations ({ac.num(online['riesgo_real_pct'], 2, '%')} "
-                f"vs {ac.num(meta['riesgo_online_historico_pct'], 2, '%')} over "
-                f"{meta['online_historico_meses']} months).",
+                f"Online risk on {facts['online_months']} mature months: {ac.num(online['riesgo_real_pct'], 2, '%')} "
+                f"({ac.num(meta['riesgo_online_historico_pct'], 2, '%')} over {meta['online_historico_meses']} months).",
             ),
             (
                 "With reject inference:",
-                f"thinly accepted bins carry an uplift (up to {ac.num(facts['max_uplift'], 1)}x). It barely moves "
-                f"the cutoffs: where the decision sits, Online already accepts {ac.num(facts['zone_lo_pct'], 0)}-"
+                f"bins with few accepted applicants get a risk uplift (up to {ac.num(facts['max_uplift'], 1)}x). It "
+                f"barely moves the cutoffs: around them Online accepts {ac.num(facts['zone_lo_pct'], 0)}-"
                 f"{ac.num(facts['zone_hi_pct'], 0)}%.",
             ),
         ],
@@ -566,7 +565,7 @@ def slide_method_risk(prs, meta: dict, facts: dict, period: str) -> None:
         W - 2 * MARGIN,
         Inches(0.9),
         "What this means in practice: if EFX ranks store applicants worse than it ranks Online ones, the "
-        "scenario cutoffs fall short. What can no longer be wrong is the height of the curve, because it is "
+        "scenario cutoffs would be too loose. The overall level of risk is not exposed to that: it is "
         "calibrated against the delinquency stores have actually had.",
         size=11.5,
         color=MUTED,
@@ -588,14 +587,15 @@ def slide_method_seasonal(prs, meta: dict, facts: dict, period: str) -> None:
             (
                 "1",
                 f"The problem: stores only have the score for {facts['stores_window']}",
-                f"The EFX score went live in stores in {facts['stores_first_month']}. Comparing "
+                f"Stores carry an EFX score only from {facts['stores_first_month']} (their decisions still use the "
+                "internal score). Comparing "
                 f"{'a single month on its own' if n == 1 else f'{n} months on their own'} against a twelve-month average requires "
                 "knowing what each month is worth.",
                 "MEASURED",
             ),
             (
                 "2",
-                f"{facts['stores_months_txt']}: no average month, and each channel has its own",
+                f"{facts['stores_months_txt']} are not average months, and each channel has its own pattern",
                 f"Index for {facts['stores_months_short']}: {facts['online_idx_txt']} in Online and "
                 f"{facts['stores_idx_txt']} in stores. Online concentrates demand around the iPhone launch "
                 f"({facts['peak_online'][0]} {ac.num(facts['peak_online'][1], 2)}) and stores around Christmas "
@@ -687,34 +687,35 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
     stores_window = span(meta["tienda_desde"], meta["tienda_hasta"])
     if pd.notna(same_prod):
         split = (
-            f"That gap has two parts: the grid (+{money(base_prod - same_prod)}/mo on the same base, "
-            f"{money(same_prod)} → {money(base_prod)}) and volume "
-            f"({'+' if same_prod >= today_prod else '−'}{money(abs(same_prod - today_prod))}: against the average "
-            f"of the 'today' window, store demand in {stores_window} runs "
-            f"{ac.num(meta.get('demanda_tienda_vs_ventana_pct', float('nan')), 0)}% higher and Online's since "
+            f"The gap has two parts. The grid in stores adds +{money(base_prod - same_prod)} a month on the same "
+            f"demand ({money(same_prod)} → {money(base_prod)}). Volume accounts for "
+            f"{'+' if same_prod >= today_prod else '−'}{money(abs(same_prod - today_prod))}: store demand in "
+            f"{stores_window} runs {ac.num(meta.get('demanda_tienda_vs_ventana_pct', float('nan')), 0)}% above the "
+            f"'today' window, and Online's since "
             f"{month_label(meta.get('online_volumen_desde', meta['online_hasta']))} "
-            f"{ac.num(meta.get('online_volumen_vs_ventana_pct', 0.0), 0)}% higher)."
+            f"{ac.num(meta.get('online_volumen_vs_ventana_pct', 0.0), 0)}% above."
         )
     else:
-        split = f"It is therefore the stores gain, measured on {stores_window} against the full 'today' window."
+        split = f"The gap is the stores gain, measured on {stores_window} against the full 'today' window."
     # Scenario rows carry the reject-inference uplift, which also falls on Online's own
     # book; the 'today' rows are realized. Said explicitly, or the table sells a basis
     # difference as an effect of the grid.
     same_risk = float(same_rows.iloc[0]["riesgo_total_pct"]) if not same_rows.empty else float("nan")
+    base_risk = float(base_rows.iloc[0]["riesgo_total_pct"]) if not base_rows.empty else float("nan")
     grid_today_basis = meta.get("riesgo_parrilla_base_hoy_pct", float("nan"))
     ri_margin = meta.get("ri_margen_online_pp", float("nan"))
     drift = float(meta.get("online_factor_riesgo", 1.0) or 1.0)
     drift_note = (
-        f" Every other row carries Online's risk ×{ac.num(drift, 2)}: at equal score, its 2026 cohorts run above "
-        "the window the curve was estimated on."
+        f" Every other row multiplies Online's risk by {ac.num(drift, 2)} (drift at equal score on its 2026 cohorts)."
         if abs(drift - 1) > 1e-9
         else ""
     )
     if pd.notna(same_risk) and pd.notna(grid_today_basis) and pd.notna(ri_margin):
         ri_note = (
-            "\n\nScenario risks carry the reject-inference uplift, a conservative margin that also falls on "
-            f"Online's own book (+{ac.num(ri_margin, 2)} pp vs realized); 'Today (measured)' is realized.{drift_note} Like "
-            f"for like, the current grid moves risk by {grid_today_basis - same_risk:+.2f} pp."
+            "\n\nReading the risk column: 'Today (measured)' is realized risk."
+            f"{drift_note} Grid rows also include the reject-inference margin (+{ac.num(ri_margin, 2)} pp on Online's "
+            "own book). On the same basis the current grid changes risk by "
+            f"{grid_today_basis - same_risk:+.2f} pp; the table shows {base_risk - same_risk:+.2f} pp."
         )
     else:
         ri_note = ""
@@ -738,12 +739,11 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
         note_y + Inches(0.34),
         chart_w,
         Inches(1.4),
-        "The current grid replicates Online's actual decisions (it accepts "
-        f"{ac.num(meta['online_parrilla_pct'], 1, '%')} of demand; the engine approved "
-        f"{ac.num(meta['online_aprobado_real_pct'], 1, '%')}: swap-in {ac.num(meta['online_swap_in_pct'], 1, '%')}, "
-        f"swap-out {ac.num(meta['online_swap_out_pct'], 1, '%')}) and every accepted application converts at the "
-        f"take-up rate of its actual decision. Modelled Online reproduces its measured rates: the gap between "
-        f"{money(base_prod)} and {money(today_prod)} per month is the store grid plus volume. {split}",
+        f"Measured production was {money(today_prod)} a month; the current grid gives {money(base_prod)}. Online "
+        "is not the reason: there the grid reproduces the engine's decisions (it accepts "
+        f"{ac.num(meta['online_parrilla_pct'], 1, '%')} of demand, the engine approved "
+        f"{ac.num(meta['online_aprobado_real_pct'], 1, '%')}; swap-in {ac.num(meta['online_swap_in_pct'], 1, '%')}, "
+        f"swap-out {ac.num(meta['online_swap_out_pct'], 1, '%')}). {split}",
         size=11,
         color=MUTED,
         spacing=1.2,
@@ -754,9 +754,9 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
         y + Inches(3.40),
         Inches(4.75),
         Inches(2.3),
-        f"{SYSTEM_APPROVAL}: demand the engine lets through — (OK + RV) today; above the cutoff and not rejected "
-        "by another rule under a grid.\n\n"
-        "Shifting the current grid keeps its shape —looser where the group is good— and gives slightly higher "
+        f"{SYSTEM_APPROVAL}: demand the engine lets through — (OK + RV) today; under a grid, demand above the "
+        "cutoff that no other rule rejects.\n\n"
+        "Shifting the current grid keeps its shape (looser for the better groups) and gives slightly higher "
         f"system approval at the same risk.{ri_note}",
         size=10.5,
         color=MUTED,
@@ -829,13 +829,11 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
     same_risk = sel.loc[TODAY_SAME_BASE, "online_riesgo_pct"] if TODAY_SAME_BASE in sel.index else float("nan")
     if unscored_n and pd.notna(same_risk):
         unscored_note = (
-            f" Online's 'Today, current demand' risk ({pct_or_dash(same_risk, 2)}) is the scored book's realized "
-            "risk times that drift: "
-            f"{unscored_n} contracts booked without an Equifax call (no score, "
-            f"{ac.num(meta['online_contratados_sin_efx_produccion_pct'], 2, '%')} of production, "
-            f"{ac.num(meta['online_contratados_sin_efx_riesgo_pct'], 1, '%')} realized risk) enter the measured "
-            f"{pct_or_dash(measured_risk, 2)} but have no bin, so they sit outside the curve and every row valued "
-            "by bin — the grid can never accept them."
+            f"\nOnline's 'Today, current demand' risk ({pct_or_dash(same_risk, 2)}) is slightly below its measured "
+            f"{pct_or_dash(measured_risk, 2)} times that factor. The reason is {unscored_n} contracts booked without "
+            f"an Equifax call ({ac.num(meta['online_contratados_sin_efx_produccion_pct'], 2, '%')} of production, "
+            f"{ac.num(meta['online_contratados_sin_efx_riesgo_pct'], 1, '%')} realized risk): they count in the measured "
+            "figure but have no score, so no row valued by score includes them and no grid could accept them."
         )
     else:
         unscored_note = ""
@@ -846,11 +844,11 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
         w,
         H - y3 - Inches(0.2),
         f"Stores: 'Today (measured)' is the {stores_today} window with the internal score; every other row is "
-        f"{stores_scored}, the only period with an EFX score. Online's rates are always {stores_today}; outside "
-        f"'Today (measured)' its volume is its current run-rate and its risk carries the drift at equal score "
-        f"(×{ac.num(float(meta.get('online_factor_riesgo', 1.0) or 1.0), 2)}). Online's risk "
-        "in the grid rows also carries the reject-inference uplift on its own book (realized "
-        f"{pct_or_dash(measured_risk, 2)}).{unscored_note}",
+        f"{stores_scored}, the only period with an EFX score.\n"
+        f"Online: its rates always come from {stores_today}. Outside 'Today (measured)' its volume is the current "
+        f"run-rate and its risk is multiplied by {ac.num(float(meta.get('online_factor_riesgo', 1.0) or 1.0), 2)} "
+        "(drift at equal score); the grid rows add the reject-inference margin on its own book."
+        f"{unscored_note}",
         size=10,
         color=MUTED,
         spacing=1.2,
@@ -914,19 +912,21 @@ def slide_closing(prs, meta: dict, facts: dict) -> None:
         [
             (
                 "Store risk is estimated.",
-                f"Store contracts with EFX are 0–{facts['stores_n_months']} months old and have no observable performance yet. "
-                f"H3 around {facts['h3_month']}, H6 around {facts['h6_month']}.",
+                f"Store contracts with an EFX score are 0–{facts['stores_n_months']} months old and have no observed "
+                f"performance yet. The whole window will have H3 around {facts['h3_month']} and H6 around "
+                f"{facts['h6_month']}.",
             ),
             (
-                "Conditional comparison.",
-                "The internal score and EFX are compared with EFX's yardstick. It does not prove EFX is better "
-                "in stores: it assumes it. What is checked is the risk level, not the ranking power.",
+                "EFX's ranking in stores is assumed.",
+                "Both scores are valued with EFX's own risk curve, so the study cannot show that EFX ranks store "
+                "customers better than the internal score: it assumes it. Only the risk level is checked against "
+                "store data.",
             ),
             (
                 "Weak low bins.",
-                f"Bins 1-{facts['low_bins']} carry under 0.5% of production each, and that is where the selection uplift "
-                f"weighs most ({ac.num(facts['max_uplift'], 1)}x). They open the loosest scenario, and the fall in store risk "
-                "under the grid rests on them (the swap-out): 'similar risk' is the robust reading, not 'lower'.",
+                f"Bins 1-{facts['low_bins']} hold under 0.5% of production each, and the selection uplift is largest "
+                f"there ({ac.num(facts['max_uplift'], 1)}x). The loosest scenario and the fall in store risk under the "
+                "grid (the swap-out) both rest on them: read the result as 'similar risk', not 'lower'.",
             ),
             (
                 "No trend in the curve.",
@@ -1130,14 +1130,15 @@ def slide_store_demand(
         y + Inches(0.34 * len(brows) + 0.2),
         Inches(4.25),
         Inches(2.4),
-        f"Window totals become a run-rate by dividing by effective months: {money(accepted['produccion_est_eur'].sum())} "
-        f"over {facts['stores_window']} ÷ {ac.num(eff, 2)} = {money(bl.loc['tienda', 'produccion_mensual_eur'])}/mo — not ÷ "
-        f"{facts['stores_n_months']}, because {facts['stores_months_short']} are not average store months (index "
-        f"{facts['stores_idx_txt']}). Risk blends by expected H6 exposure, the base of b2: stores are "
+        f"Run-rate: window totals are divided by effective months, not calendar months. "
+        f"{money(accepted['produccion_est_eur'].sum())} over {facts['stores_window']} ÷ {ac.num(eff, 2)} = "
+        f"{money(bl.loc['tienda', 'produccion_mensual_eur'])}/mo, not ÷ {facts['stores_n_months']}: "
+        f"{facts['stores_months_short']} are not average store months (index {facts['stores_idx_txt']}).\n"
+        "Blend: risk is weighted by expected H6 exposure, the base of b2. Stores are "
         f"{ac.num(bl.loc['tienda', 'demanda_mensual_eur'] / bl.loc['total', 'demanda_mensual_eur'] * 100, 0)}% of "
-        f"demand but {ac.num(bl.loc['tienda', 'peso_exposicion_pct'], 0)}% of exposure, because stores book "
+        f"demand but {ac.num(bl.loc['tienda', 'peso_exposicion_pct'], 0)}% of exposure, because they book "
         f"{ac.num(take_up_stores, 0)}% of what the engine approves and Online {ac.num(take_up_online, 0)}%. Online's "
-        f"{ac.num(bl.loc['online', 'riesgo_pct'], 2, '%')} carries {drift_txt}the reject-inference uplift on its own "
+        f"{ac.num(bl.loc['online', 'riesgo_pct'], 2, '%')} includes {drift_txt}the reject-inference margin on its own "
         # Realized = measured on the booked book (p1 TOTAL). Backing it out of the blended figure
         # (minus the RI margin) left the drift factor inside and called the result realized.
         f"book (realized {ac.num(online['riesgo_real_pct'], 2, '%')}).",
@@ -1167,7 +1168,7 @@ def slide_store_demand(
             ),
             (
                 "4 · Impute risk.",
-                "Each accepted € takes its bin's Online risk (reject-inference blended), weighted by expected H6 "
+                "Each accepted € takes its bin's Online risk (after the selection correction), weighted by expected H6 "
                 "exposure; the level is rescaled by "
                 f"{ac.num(meta['factor_nivel_tienda'], 3)} so that today's store book reproduces its realized "
                 f"{ac.num(meta['riesgo_tienda_realizado_pct'], 2, '%')}.",
@@ -1176,7 +1177,7 @@ def slide_store_demand(
                 "5 · What the grid leaves out.",
                 f"The swap-out is {ac.num(swap_out['pct_demanda'], 1, '%')} of demand with "
                 f"{ac.num(swap_out['riesgo_imputado_pct'], 0, '%')} imputed risk (median EFX "
-                f"{ac.num(swap_out['score_mediano'], 0)}): the octroi's weakest approvals. The swap-in brings "
+                f"{ac.num(swap_out['score_mediano'], 0)}): the weakest approvals of the internal score. The swap-in brings "
                 f"{ac.num(swap_in['pct_demanda'], 1, '%')} of demand at {ac.num(swap_in['riesgo_imputado_pct'], 1, '%')}. "
                 f"Light-assessment rejections ({ac.num(sw.iloc[5]['pct_demanda'], 1, '%')} of demand) never reach the "
                 "grid: no Equifax call, no score.",
@@ -1257,7 +1258,10 @@ def extraction_step(stores_last_month: str, meta: dict) -> str:
     rest = "EFX score in stores and their performance history to anchor the risk level."
     online_to, stores_to = meta.get("online_volumen_hasta"), meta.get("tienda_hasta")
     if online_to and stores_to and str(online_to) >= str(stores_to):
-        return f"Keep both channels refreshed past {stores_last_month}: {rest}"
+        return (
+            f"Keep refreshing both channels beyond {stores_last_month}: each month adds scored store demand and "
+            "matures its performance, which anchors the risk level."
+        )
     return f"Refresh Online through {stores_last_month}, {rest}"
 
 
@@ -1376,8 +1380,8 @@ def build(data_dir: Path, out_path: Path) -> Path:
         "Where the stores improvement comes from",
         "Appendix · Breakdown by segment",
         paths["stores_segments"],
-        f"'New' is {ac.num(facts['new_share_pct'], 0)}% of store demand and where risk falls. '>=G' is absent: it "
-        "is always rejected, so it has neither approval nor risk.",
+        f"'New' customers are {ac.num(facts['new_share_pct'], 0)}% of store demand, and most of the improvement "
+        "comes from them. '>=G' is absent: it is always rejected, so it has neither approval nor risk.",
         period=f"Stores {p_stores}",
     )
     slide_chart(
@@ -1387,7 +1391,7 @@ def build(data_dir: Path, out_path: Path) -> Path:
         paths["seasonality"],
         f"Stores only have the score for {facts['stores_window']}, so their weight in Apple depends on how it is "
         f"annualised. Stores peak in {facts['peak_stores_long']} and {facts['weak_stores_long']} is their weakest "
-        "month, the opposite of Online: using Online's curve would have "
+        "month, the opposite of Online: using Online's seasonal profile would have "
         f"{'inflated' if meta['peso_tienda_indice_online_pct'] > meta['peso_tienda_propio_pct'] else 'cut'} their "
         f"weight to {ac.num(meta['peso_tienda_indice_online_pct'], 0)}% when with their own seasonality it is "
         f"{ac.num(meta['peso_tienda_propio_pct'], 0)}%.",
