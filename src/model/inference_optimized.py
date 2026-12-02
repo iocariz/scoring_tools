@@ -2057,6 +2057,7 @@ def run_optimization_pipeline(
     inv_vars: list[str] | None = None,
     per_bin_stress: pd.DataFrame | None = None,
     per_bin_tasa_fin: pd.DataFrame | None = None,
+    booked_risk_shrinkage_strength: float = 0.0,
 ):
     """Run the optimization pipeline: aggregate data, apply risk models, reject inference, and generate visualizations.
 
@@ -2120,6 +2121,15 @@ def run_optimization_pipeline(
         model_variables=risk_inference.get("model_variables"),
         per_bin_stress=per_bin_stress,
     )
+
+    # Thin-cell shrinkage of the booked risk (default off). Applied here, not inside
+    # compute_pre_reject_inference_data, so the RI optimizer's validation keeps raw outcomes.
+    if booked_risk_shrinkage_strength > 0:
+        from src.model.booked_shrinkage import shrink_booked_summary
+
+        data_sumary_desagregado_booked = shrink_booked_summary(
+            data_sumary_desagregado_booked, data_booked, risk_inference, VARIABLES, booked_risk_shrinkage_strength
+        )
 
     # Apply reject inference adjustment (after stressor, before tasa_fin)
     if reject_inference_method != "none":

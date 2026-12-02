@@ -130,6 +130,7 @@ def run_optimization_phase(
         inv_vars=settings.inv_vars,
         per_bin_stress=per_bin_stress,
         per_bin_tasa_fin=per_bin_tasa_fin,
+        booked_risk_shrinkage_strength=settings.booked_risk_shrinkage_strength,
     )
 
     # Build values_per_var dict for all variables
