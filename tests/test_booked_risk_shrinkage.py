@@ -174,3 +174,122 @@ class TestWhereItApplies:
 
         with pytest.raises(ValueError, match="no loan count"):
             shrink_booked_summary(summary, loans, {"best_model_info": {"model": None}, "features": []}, VARIABLES, 25.0)
+
+
+class TestConfidenceIntervalOnTheShrunkBasis:
+    """The bootstrap resampled raw loan outcomes. With the accepted cells holding no observed
+    default, the interval could not bracket the shrunk headline (direct-pl-new: point 1.19%,
+    interval 0.83-0.99%)."""
+
+    @staticmethod
+    def _case():
+        from src.model.booked_shrinkage import CellShrinkage
+        from src.optimize.optimization_utils import CellGrid
+
+        rng = np.random.RandomState(42)
+        rows = []
+        # Accepted cells: few loans, no default. Rejected cells: many loans, some defaults.
+        for v0, v1, n, p_default in ((1, 1, 6, 0.0), (1, 2, 6, 0.0), (2, 1, 300, 0.05), (2, 2, 300, 0.10)):
+            for _ in range(n):
+                rows.append((v0, v1, 1000.0, 1000.0 if rng.rand() < p_default else 0.0, 6000.0))
+        loans = pd.DataFrame(rows, columns=["v0", "v1", "oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6"])
+        cells = loans.groupby(VARIABLES, as_index=False)[["oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6"]].sum()
+        grid = CellGrid.from_summary(cells, VARIABLES)
+        mask = np.array([1 if combo[0] == 1 else 0 for combo in grid.cell_index])
+        model = np.array(
+            [
+                {(1, 1): 1.0, (1, 2): 2.0, (2, 1): 4.0, (2, 2): 8.0}[tuple(int(c) for c in combo)]
+                for combo in grid.cell_index
+            ]
+        )
+        return loans, grid, mask, CellShrinkage(model, 25.0)
+
+    def test_object_reproduces_the_summary_shrinkage(self):
+        from src.model.booked_shrinkage import CellShrinkage
+
+        summary, counts, model = _cells(ROWS)
+
+        applied = CellShrinkage(model.to_numpy(), 25.0).apply(summary[NUM], summary[DEN], counts)
+
+        expected = shrink_booked_cell_risk(summary, counts, model, prior_strength=25.0)[NUM]
+        np.testing.assert_allclose(applied, expected)
+
+    def test_interval_brackets_the_shrunk_point_and_raw_realized_stays_at_zero(self):
+        from src.analysis.bootstrap import calculate_bootstrap_intervals
+
+        loans, grid, mask, shrinkage = self._case()
+        cells = loans.assign(n=1).groupby(VARIABLES)[["todu_30ever_h6", "todu_amt_pile_h6", "n"]].sum()
+        cells = cells.reindex(pd.MultiIndex.from_tuples(list(grid.cell_index)))
+        shrunk = shrinkage.apply(cells["todu_30ever_h6"], cells["todu_amt_pile_h6"], cells["n"])
+        accepted = mask == 1
+        point = 7 * 100 * shrunk[accepted].sum() / cells["todu_amt_pile_h6"].to_numpy()[accepted].sum()
+
+        raw = calculate_bootstrap_intervals(loans, mask=mask, grid=grid, variables=VARIABLES, n_bootstraps=200)
+        on = calculate_bootstrap_intervals(
+            loans, mask=mask, grid=grid, variables=VARIABLES, n_bootstraps=200, shrinkage=shrinkage
+        )
+
+        assert point > 0
+        assert raw["risk_ci_upper"] == 0.0  # the defect: no default can ever be drawn
+        assert on["risk_ci_basis"] == "shrunk_booked"
+        assert on["risk_ci_lower"] <= point <= on["risk_ci_upper"]
+        assert on["risk_booked_ci_upper"] == 0.0  # realized basis is untouched
+
+    def test_selection_aware_bootstrap_reads_the_shrunk_surface(self):
+        from src.analysis.selection_uncertainty import selection_aware_bootstrap
+
+        loans, grid, mask, shrinkage = self._case()
+        kwargs = {
+            "data_booked": loans,
+            "grid": grid,
+            "pareto_masks": [mask],
+            "variables": VARIABLES,
+            "threshold": 5.0,
+            "n_bootstraps": 50,
+        }
+
+        raw = selection_aware_bootstrap(**kwargs)
+        on = selection_aware_bootstrap(**kwargs, shrinkage=shrinkage)
+
+        assert raw.candidate_risk_orig[0] == 0.0
+        assert on.candidate_risk_orig[0] > 0.0
+
+    def test_scenarios_pass_the_shrinkage_to_both_bootstraps(self):
+        import inspect
+
+        from src.pipeline import scenarios
+
+        assert inspect.getsource(scenarios.run_scenario_analysis).count("shrinkage=shrinkage") == 2
+
+    def test_unresampled_loans_reproduce_the_headline_numerators(self):
+        """The interval is only 'on the same basis' if the bootstrap, fed the original loans,
+        lands exactly on the shrunk numerators the optimiser read — annualisation included."""
+        from src.analysis.bootstrap import _ShrinkageBootstrapContext
+        from src.optimize.optimization_utils import CutoffSpec
+
+        loans, grid, mask, shrinkage = self._case()
+        annual_coef = 0.8
+        summary = (
+            loans.assign(n=1).groupby(VARIABLES, as_index=False)[["todu_30ever_h6", "todu_amt_pile_h6", "n"]].sum()
+        )
+        positions = [grid.cell_index[(row.v0, row.v1)] for row in summary.itertuples()]
+        headline = shrink_booked_cell_risk(
+            pd.DataFrame(
+                {
+                    "v0": summary.v0,
+                    "v1": summary.v1,
+                    NUM: summary.todu_30ever_h6 * annual_coef,
+                    DEN: summary.todu_amt_pile_h6 * annual_coef,
+                }
+            ),
+            summary.n,
+            pd.Series(shrinkage.model_rate[positions]),
+            prior_strength=shrinkage.prior_strength,
+        )
+        accepted = np.array([mask[p] == 1 for p in positions])
+
+        ctx = _ShrinkageBootstrapContext(shrinkage, grid, CutoffSpec.from_mask(mask, grid))
+        num, den = ctx.accepted_sums(ctx.with_positions(loans))
+
+        assert annual_coef * num == pytest.approx(headline[NUM][accepted].sum())
+        assert annual_coef * den == pytest.approx(headline[DEN][accepted].sum())

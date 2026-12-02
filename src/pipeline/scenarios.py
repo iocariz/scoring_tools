@@ -211,6 +211,11 @@ def run_scenario_analysis(
     # winner's curse the fixed-mask CI cannot see. Diagnostic — and, when
     # selection_risk_basis="ci_upper" (Phase C), the source of the
     # per-candidate CI the noise-margin selection rule consumes.
+    from src.model.booked_shrinkage import build_cell_shrinkage
+    from src.pipeline.cutoff_optimization import _booked_shrinkage_strength
+
+    shrinkage = build_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True))
+
     sel_boot = None
     if settings.risk_indicator != "b2_ever_h6":
         # The selection-aware bootstrap simulates re-selection on the b2 basis — with a
@@ -234,6 +239,7 @@ def run_scenario_analysis(
             rejected_loans=rejected_loans_main if not rejected_loans_main.empty else None,
             rep_cells=data_summary_desagregado,
             n_bootstraps=settings.n_bootstraps,
+            shrinkage=shrinkage,
         )
         if sel_boot is not None:
             logger.info(
@@ -328,6 +334,7 @@ def run_scenario_analysis(
         grid=grid,
         rejected_loans=rejected_loans_main,
         rep_cells=data_summary_desagregado,
+        shrinkage=shrinkage,
     )
     logger.debug(f"[{segment}] Scenario {scenario_name} CI: {ci_data}")
 
