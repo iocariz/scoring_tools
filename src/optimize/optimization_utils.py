@@ -510,6 +510,41 @@ def count_monotonicity_violations(
     return int(np.count_nonzero(riskier & accepted[:, None] & ~accepted[None, :]))
 
 
+def drop_vacuous_must_accept(
+    grid: CellGrid,
+    fixed_cells: dict[int, int] | None,
+    risk_num_col: str = "todu_30ever_h6",
+    risk_den_col: str = "todu_amt_pile_h6",
+) -> tuple[dict[int, int] | None, list[int]]:
+    """Drop must-accept pins on cells that are absent from this cohort.
+
+    A must-accept cell that has no records and no production contributes nothing to either
+    side of the risk ratio: forcing it in is a no-op, not the F8 hazard (production without
+    risk evidence). It happens legitimately under sequential cutoff ordering, where the floor
+    segment's cohort populates cells this segment's cohort does not.
+
+    Returns the pins without those cells, and the must-accept cells that still have no usable
+    risk evidence (real production, no outcome) — those remain a conflict for the caller.
+    Every solve that takes ``fixed_cells`` must go through this, or it is infeasible.
+    """
+    if not fixed_cells:
+        return fixed_cells, []
+    usable = grid.usable_risk_mask(risk_num_col, risk_den_col)
+    conflicts = [idx for idx, val in fixed_cells.items() if val == 1 and not usable[idx]]
+    if not conflicts:
+        return fixed_cells, []
+    observed = grid.observed if len(grid.observed) == grid.n_cells else np.ones(grid.n_cells, dtype=bool)
+    production = grid.cell_data["oa_amt_h0"].to_numpy(dtype=float)
+    vacuous = {idx for idx in conflicts if not observed[idx] and production[idx] == 0.0}
+    if vacuous:
+        logger.warning(
+            f"Dropping {len(vacuous)} vacuous must-accept cell(s) {sorted(vacuous)}: unobserved in this "
+            "cohort with zero production (floor policy cells absent from this segment's population)."
+        )
+    cleaned = {idx: val for idx, val in fixed_cells.items() if idx not in vacuous}
+    return cleaned, [idx for idx in conflicts if idx not in vacuous]
+
+
 def remap_fixed_cells(
     fixed_cells: dict[int, int] | None, source_grid: CellGrid, target_grid: CellGrid
 ) -> tuple[dict[int, int], int]:
@@ -941,26 +976,10 @@ def trace_pareto_frontier(
     # One-time (per sweep) check — both the MILP and GA-fallback paths share this grid.
     _warn_unenforceable_swapin_caps(grid.cell_data.columns, max_swapin_production_pct, max_swapin_risk)
 
+    # Vacuous floor cells (absent from this cohort) are dropped; cells with REAL production
+    # and no usable risk still fail below.
     usable = grid.usable_risk_mask(risk_num_col, risk_den_col)
-    conflicts = [idx for idx, val in (fixed_cells or {}).items() if val == 1 and not usable[idx]]
-    if conflicts:
-        # VACUOUS floor cells: a must-accept cell that is entirely absent from THIS
-        # cohort (phantom, zero production) contributes nothing to either side of the
-        # risk ratio — forcing it in is a no-op, not the F8 hazard (production without
-        # risk evidence). This happens legitimately under sequential cutoff ordering:
-        # the floor segment's cohort populates cells this segment's cohort does not.
-        # Drop them from the pins with a warning; cells with REAL production and no
-        # usable risk still fail below.
-        observed = grid.observed if len(grid.observed) == grid.n_cells else np.ones(grid.n_cells, dtype=bool)
-        production_arr = grid.cell_data["oa_amt_h0"].to_numpy(dtype=float)
-        vacuous = [idx for idx in conflicts if not observed[idx] and production_arr[idx] == 0.0]
-        if vacuous:
-            logger.warning(
-                f"Dropping {len(vacuous)} vacuous must-accept cell(s) {vacuous}: unobserved in this "
-                "cohort with zero production (floor policy cells absent from this segment's population)."
-            )
-            fixed_cells = {idx: val for idx, val in fixed_cells.items() if idx not in vacuous}
-            conflicts = [idx for idx in conflicts if idx not in vacuous]
+    fixed_cells, conflicts = drop_vacuous_must_accept(grid, fixed_cells, risk_num_col, risk_den_col)
     if conflicts:
         raise ValueError(
             f"Must-accept cells {conflicts} have no usable risk evidence for {risk_col} (audit F8). "

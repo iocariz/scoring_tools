@@ -3913,6 +3913,43 @@ def _get_total_row(consolidated_df: pd.DataFrame, period: str, scenario: str = "
 # closure-light extraction phase of todo #57.
 
 
+def _mask_and_grid(
+    df_opt: pd.DataFrame,
+    df_sum: pd.DataFrame,
+    variables: list[str],
+    seg_name: str,
+    fallback_summary_path: Path | None = None,
+) -> tuple[np.ndarray | None, Any]:
+    """The persisted acceptance mask and a grid it is aligned with, or ``(None, None)``.
+
+    The mask is indexed on the grid of the cohort it was built on. A frozen MR policy carries
+    the MAIN mask, and the MR cohort can lack a whole bin value, so the MR grid is smaller
+    (400 vs 380 cells on the 2026-12 extract). The mask is then paired with the grid of
+    *fallback_summary_path* (the main-period summary): records are classified by cell
+    coordinates, so that grid classifies the MR cells correctly. Without a grid of the right
+    size there is no mask — the caller must not present a guess as the policy.
+    """
+    if "acceptance_mask" not in df_opt.columns or pd.isna(df_opt.iloc[0].get("acceptance_mask")):
+        return None, None
+    from src.optimize.optimization_utils import CellGrid, decode_mask
+
+    try:
+        mask = decode_mask(str(df_opt.iloc[0]["acceptance_mask"]))
+        grid = CellGrid.from_summary(df_sum, variables)
+        if len(mask) == grid.n_cells:
+            return mask, grid
+        own_cells = grid.n_cells
+        if fallback_summary_path is not None and fallback_summary_path.exists():
+            grid = CellGrid.from_summary(pd.read_csv(fallback_summary_path), variables)
+            if len(mask) == grid.n_cells:
+                return mask, grid
+    except (pd.errors.ParserError, OSError, ValueError, KeyError) as e:
+        logger.warning(f"[{seg_name}] Could not decode acceptance_mask: {e}")
+        return None, None
+    logger.warning(f"[{seg_name}] acceptance_mask length ({len(mask)}) does not match grid cells ({own_cells})")
+    return None, None
+
+
 def _build_income_bin_tables(
     output_base: Path,
     segments: dict[str, dict[str, Any]],
@@ -3956,24 +3993,13 @@ def _build_income_bin_tables(
     if df_sum.empty or df_opt.empty or "income_bin" not in df_sum.columns:
         return []
 
-    mask = None
-    grid = None
-    if "acceptance_mask" in df_opt.columns and pd.notna(df_opt.iloc[0].get("acceptance_mask")):
-        try:
-            from src.optimize.optimization_utils import CellGrid, decode_mask
-
-            grid = CellGrid.from_summary(df_sum, variables)
-            mask = decode_mask(str(df_opt.iloc[0]["acceptance_mask"]))
-            if len(mask) != len(grid.cell_data):
-                logger.warning(
-                    f"[{seg_name}] acceptance_mask length ({len(mask)}) does not match grid cells ({len(grid.cell_data)})"
-                )
-                mask = None
-                grid = None
-        except Exception as e:
-            logger.warning(f"[{seg_name}] Could not decode acceptance_mask for income-bin RP tables: {e}")
-            mask = None
-            grid = None
+    mask, grid = _mask_and_grid(
+        df_opt, df_sum, variables, seg_name, fallback_summary_path=data_dir / "data_summary_desagregado_base.csv"
+    )
+    if mask is None and len(variables) > 2:
+        # The 2-variable cut map cannot express an N-variable policy: it would reject everything.
+        logger.warning(f"[{seg_name}] No usable acceptance mask for the {period} income-bin tables; skipping them.")
+        return []
 
     from src.analysis.mr_pipeline import calculate_metrics_from_cuts
 
