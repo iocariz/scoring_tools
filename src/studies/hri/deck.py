@@ -12,9 +12,11 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 from matplotlib.colors import ListedColormap
 from matplotlib.patches import Patch
 from pptx import Presentation
+from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches
 
 from src.studies.apple.deck_charts import CURRENT, GRID, INK, MUTED, PROPOSED, _style, save_chart
@@ -35,7 +37,7 @@ from src.studies.apple.followup_deck import (
     es,
     meur,
 )
-from src.studies.hri.comparison import compare
+from src.studies.hri.comparison import compare, segment_equivalences
 
 ONLY_HRI = "#E67E22"  # celdas que solo acepta el HRI
 NEITHER = "#EEF0F2"
@@ -135,8 +137,9 @@ def chart_cells(r: dict, other: str = "in_hri") -> plt.Figure:
         ax.tick_params(which="both", length=0)
         for side in ax.spines.values():
             side.set_color(GRID)
-        ax.set_xlabel("tramo de score interno", fontsize=11.5)
-        ax.set_ylabel("tramo de score Equifax", fontsize=11.5)
+        safer = r.get("higher_is_safer", set())
+        ax.set_xlabel("tramo de score interno" + (" (más alto = mejor)" if col_var in safer else ""), fontsize=11.5)
+        ax.set_ylabel("tramo de score Equifax" + (" (más alto = mejor)" if row_var in safer else ""), fontsize=11.5)
         if panel is not None:
             ax.set_title(f"tramo de ingresos {int(panel)}", fontsize=12.5, color=MUTED, loc="left")
     fig.legend(
@@ -161,6 +164,15 @@ def chart_cells(r: dict, other: str = "in_hri") -> plt.Figure:
 # --------------------------------------------------------------------------- #
 def _blank(prs):
     return prs.slides.add_slide(prs.slide_layouts[6])
+
+
+def _left_align_last_table(slide, columns: tuple[int, ...]) -> None:
+    """Alinea a la izquierda columnas de texto de la última tabla (``_table`` alinea a la derecha, para cifras)."""
+    table = slide.shapes[-1].table
+    for row in table.rows:
+        for c in columns:
+            for para in row.cells[c].text_frame.paragraphs:
+                para.alignment = PP_ALIGN.LEFT
 
 
 def _tile(slide, x, y, w, label: str, value: str, note: str, color=C_ACCENT) -> None:
@@ -200,7 +212,8 @@ def slide_title(prs, r: dict, today: str, population: str) -> None:
         Inches(1.4),
         f"Con las zonas de confort tal como están (b2 {es(r['target_b2'], 2)} %, HRI {es(r['target_hri'], 2)} %), pasar al HRI "
         f"recorta la producción propuesta un {es(abs(100 * (r['hri'].production / r['b2'].production - 1)))} %. Casi todo el efecto "
-        "viene de que el objetivo de HRI es más exigente, no de que el indicador ordene distinto.",
+        "viene de que el objetivo de HRI es más exigente, no de que el indicador ordene distinto. Para que los dos "
+        f"objetivos pidan lo mismo, el de HRI tendría que ser {es(r['b2'].hri_pct, 2)} %.",
         size=16,
         color=C_MUTED,
         spacing=1.25,
@@ -298,6 +311,7 @@ def slide_design(prs, r: dict, period: str, population: str) -> None:
     bottom = _table(
         slide, MARGIN, y + Inches(0.1), W - 2 * MARGIN, rows, col_w=[1.2, 2.6, 1.4, 6.0], row_h=0.4, font_pt=12
     )
+    _left_align_last_table(slide, (1, 3))
     _bullets(
         slide,
         MARGIN,
@@ -494,7 +508,7 @@ def slide_cells(prs, r: dict, img: Path, period: str, equal_exigency: bool = Fal
 def slide_out_of_time(prs, r: dict, period: str) -> None:
     slide = _blank(prs)
     y = _header(slide, "Fuera de muestra, ninguna cumple el objetivo de HRI", "Contraste", period)
-    b2, hri = r["b2"], r["hri"]
+    b2, hri, equal = r["b2"], r["hri"], r["equal"]
     rows = [
         [
             "Decisión",
@@ -521,6 +535,17 @@ def slide_out_of_time(prs, r: dict, period: str) -> None:
             meur(hri.mr_production),
         ],
     ]
+    if equal:
+        rows.append(
+            [
+                f"C · HRI ≤ {es(b2.hri_pct, 3)} %",
+                es(equal.b2_pct, 2, " %"),
+                es(equal.mr_b2_pct, 2, " %"),
+                es(equal.hri_pct, 2, " %"),
+                es(equal.mr_hri_pct, 2, " %"),
+                meur(equal.mr_production),
+            ]
+        )
     bottom = _table(
         slide,
         MARGIN,
@@ -543,10 +568,11 @@ def slide_out_of_time(prs, r: dict, period: str) -> None:
                 "contratado (sin inferencia sobre los rechazados).",
             ),
             (
-                "La decisión con HRI no sale mejor.",
-                f"Su HRI posterior es {es(hri.mr_hri_pct, 2)} % frente a {es(b2.mr_hri_pct, 2)} % de la decisión de hoy, y su b2 "
-                f"{es(hri.mr_b2_pct, 2)} % frente a {es(b2.mr_b2_pct, 2)} %. La diferencia descansa en pocas celdas: se lee como "
-                "«no hay ventaja visible», no como «es peor».",
+                "Las decisiones tomadas con HRI no salen mejor.",
+                f"El HRI posterior de B es {es(hri.mr_hri_pct, 2)} %"
+                + (f" y el de C {es(equal.mr_hri_pct, 2)} %" if equal else "")
+                + f", frente a {es(b2.mr_hri_pct, 2)} % de la decisión de hoy; en b2 pasa lo mismo. La diferencia descansa en "
+                "pocas celdas: se lee como «no hay ventaja visible», no como «es peor».",
             ),
             (
                 "El nivel de HRI ha subido.",
@@ -559,7 +585,71 @@ def slide_out_of_time(prs, r: dict, period: str) -> None:
     )
 
 
-def slide_closing(prs, r: dict) -> None:
+def slide_equivalence(prs, r: dict, table: pd.DataFrame, period: str) -> None:
+    """Qué objetivo de HRI mantiene la exigencia de hoy en cada segmento."""
+    slide = _blank(prs)
+    y = _header(slide, "Qué objetivo de HRI equivale al de hoy, por segmento", "Equivalencia", period)
+    rows = [
+        ["Segmento", "Objetivo b2", "b2 de la decisión", "HRI equivalente", "HRI / b2", "HRI / b2 en lo contratado"]
+    ]
+    for row in table.itertuples():
+        rows.append(
+            [
+                row.segment,
+                es(row.target_b2, 2, " %"),
+                es(row.b2_pct, 2, " %"),
+                es(row.hri_pct, 2, " %"),
+                es(row.ratio, 2),
+                es(row.booked_ratio, 2),
+            ]
+        )
+    bottom = _table(
+        slide,
+        MARGIN,
+        y + Inches(0.1),
+        W - 2 * MARGIN,
+        rows,
+        col_w=[3.4, 1.3, 1.6, 1.6, 1.2, 2.2],
+        row_h=0.36,
+        font_pt=11.5,
+    )
+    implied = r["target_hri"] / r["target_b2"]
+    _bullets(
+        slide,
+        MARGIN,
+        bottom + Inches(0.3),
+        W - 2 * MARGIN,
+        [
+            (
+                "Cómo se lee.",
+                "Para cada segmento se toma la decisión que hoy sale con su objetivo de b2 y se mide su HRI. Ese HRI es el "
+                "objetivo que mantiene la exigencia actual.",
+            ),
+            (
+                "No hay un factor único.",
+                f"La relación va de {es(table['ratio'].min(), 2)} a {es(table['ratio'].max(), 2)} según el segmento. Las zonas de "
+                f"confort ({es(r['target_hri'], 2)} % sobre {es(r['target_b2'], 2)} %) implican {es(implied, 2)}: "
+                f"{int((table['ratio'] > implied + 0.01).sum())} de {len(table)} segmentos quedan por encima, y ahí ese objetivo "
+                "de HRI endurece la política.",
+            ),
+            (
+                "Por qué.",
+                f"En lo que se acepta, el HRI está más cerca del b2 que en el conjunto de lo contratado (ahí la relación va de "
+                f"{es(table['booked_ratio'].min(), 2)} a {es(table['booked_ratio'].max(), 2)}). Un objetivo fijado con la cartera "
+                "total sale demasiado exigente para la cartera aceptada.",
+            ),
+            (
+                "Cautela.",
+                "En estas ejecuciones cada segmento entrena su propio modelo y los segmentos con pocos contratos por celda dan una "
+                "equivalencia menos fiable. Si un objetivo de b2 no se alcanza por un suelo heredado, la fila refleja el b2 real "
+                "de la decisión.",
+            ),
+        ],
+        size=12,
+    )
+
+
+def slide_closing(prs, r: dict, has_equivalence: bool = False) -> None:
     slide = _blank(prs)
     y = _header(slide, "Qué hay que decidir y qué falta", "Decisión y límites")
     half = (W - 2 * MARGIN - Inches(0.5)) / 2
@@ -572,10 +662,10 @@ def slide_closing(prs, r: dict) -> None:
         half,
         [
             (
-                "¿El objetivo de HRI debe ser equivalente o más estricto?",
-                f"Si la intención es mantener la exigencia de hoy, el objetivo equivalente es un HRI de {es(b2.hri_pct, 2)} %. "
-                f"Con {es(r['target_hri'], 2)} % se endurece la política y se pierde un "
-                f"{es(abs(100 * (r['hri'].production / b2.production - 1)))} % de producción.",
+                "Recalibrar el objetivo de HRI.",
+                f"Si debe equivaler al de b2, {es(r['target_hri'], 2)} % no lo es: para esta población el equivalente es "
+                f"{es(b2.hri_pct, 2)} %. Con {es(r['target_hri'], 2)} % se endurece la política y se pierde un "
+                f"{es(abs(100 * (r['hri'].production / b2.production - 1)))} % de producción sin haberlo decidido.",
             ),
             (
                 "¿Con qué periodo se fija?",
@@ -583,8 +673,11 @@ def slide_closing(prs, r: dict) -> None:
                 "con la cohorte reciente antes de adoptarla.",
             ),
             (
-                "¿Se extiende al resto de segmentos?",
-                "Solo se ha simulado el no premium. La equivalencia entre objetivos puede ser distinta en cada uno.",
+                "¿Un objetivo por segmento?",
+                "La equivalencia cambia de un segmento a otro (diapositiva anterior): un factor único deja a unos más "
+                "exigentes y a otros menos. Lo coherente es fijar el HRI de cada segmento a partir de su decisión de hoy."
+                if has_equivalence
+                else "Solo se ha simulado esta población. La equivalencia entre objetivos puede ser distinta en cada segmento.",
             ),
         ],
         size=12.5,
@@ -619,8 +712,19 @@ def slide_closing(prs, r: dict) -> None:
     )
 
 
-def build(runs_dir: Path, out_path: Path, segment: str, population: str, period: str, today: str | None = None) -> Path:
+def build(
+    runs_dir: Path,
+    out_path: Path,
+    segment: str,
+    population: str,
+    period: str,
+    today: str | None = None,
+    equivalence_runs: tuple[Path, Path] | None = None,
+) -> Path:
+    """*equivalence_runs* = (batch optimised on b2, batch optimised on HRI) of every segment: adds the
+    slide with the HRI target equivalent to each segment's b2 target."""
     r = compare(runs_dir, segment)
+    equivalence = segment_equivalences(*equivalence_runs) if equivalence_runs else pd.DataFrame()
     img = out_path.parent / "images_hri"
     charts = {
         "production": save_chart(chart_production(r), img / "produccion.png"),
@@ -643,7 +747,9 @@ def build(runs_dir: Path, out_path: Path, segment: str, population: str, period:
     if charts["cells_equal"]:
         slide_cells(prs, r, charts["cells_equal"], period, equal_exigency=True)
     slide_out_of_time(prs, r, period)
-    slide_closing(prs, r)
+    if not equivalence.empty:
+        slide_equivalence(prs, r, equivalence, period)
+    slide_closing(prs, r, has_equivalence=not equivalence.empty)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out_path))
     return out_path
