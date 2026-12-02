@@ -106,8 +106,12 @@ def chart_bridge(r: dict) -> plt.Figure:
     return fig
 
 
-def chart_cells(r: dict) -> plt.Figure:
-    """Mapa de celdas: qué acepta cada indicador, por tramo de ingresos."""
+def chart_cells(r: dict, other: str = "in_hri") -> plt.Figure:
+    """Mapa de celdas: qué acepta cada indicador, por tramo de ingresos.
+
+    *other* es la columna de la decisión con HRI que se compara con la de b2: ``in_hri`` (a su
+    zona de confort) o ``in_equal`` (a la misma exigencia que la de b2).
+    """
     surface, (row_var, col_var, *rest) = r["surface"], r["variables"]
     panels = sorted(surface[rest[0]].unique()) if rest else [None]
     rows, cols = sorted(surface[row_var].unique()), sorted(surface[col_var].unique())
@@ -117,7 +121,8 @@ def chart_cells(r: dict) -> plt.Figure:
         part = surface if panel is None else surface[surface[rest[0]] == panel]
         grid = np.zeros((len(rows), len(cols)))
         for cell in part.itertuples():
-            code = 4 if cell.in_b2 and cell.in_hri else 2 if cell.in_b2 else 3 if cell.in_hri else 1
+            with_hri = getattr(cell, other)
+            code = 4 if cell.in_b2 and with_hri else 2 if cell.in_b2 else 3 if with_hri else 1
             grid[rows.index(getattr(cell, row_var)), cols.index(getattr(cell, col_var))] = code
         ax.imshow(grid, cmap=cmap, vmin=0, vmax=4, aspect="auto", origin="lower")
         ax.set_xticks(range(len(cols)))
@@ -419,29 +424,55 @@ def slide_bridge(prs, r: dict, img: Path, period: str) -> None:
     )
 
 
-def slide_cells(prs, r: dict, img: Path, period: str) -> None:
+def slide_cells(prs, r: dict, img: Path, period: str, equal_exigency: bool = False) -> None:
+    """Qué celdas distinguen la decisión con b2 de una decisión con HRI.
+
+    Con las zonas de confort (A con B) se mezclan dos efectos: el indicador y un objetivo más
+    exigente. A igual exigencia (A con C) solo queda el del indicador.
+    """
     slide = _blank(prs)
-    y = _header(slide, "Qué celdas cambian", "Detalle", period)
+    title = (
+        "Qué celdas cambian a igual exigencia (A con C)"
+        if equal_exigency
+        else "Qué celdas cambian con las zonas de confort (A con B)"
+    )
+    y = _header(slide, title, "Detalle", period)
     left = Inches(7.4)
     _picture(slide, img, MARGIN, y, left, H - y - Inches(0.45))
     x2 = MARGIN + left + Inches(0.3)
     w2 = W - x2 - MARGIN
-    g = r["groups"]
+    g = r["groups_equal"] if equal_exigency else r["groups"]
     rows = [["Celdas", "Nº", "Producción", "b2", "HRI"]]
     for label, key in (("Las aceptan los dos", "both"), ("Solo con b2", "only_b2"), ("Solo con HRI", "only_hri")):
         d = g[key]
         rows.append([label, str(d.cells), meur(d.production), es(d.b2_pct, 2, " %"), es(d.hri_pct, 2, " %")])
     bottom = _table(slide, x2, y + Inches(0.1), w2, rows, col_w=[2.2, 0.6, 1.4, 0.9, 0.9], row_h=0.4, font_pt=11)
-    _bullets(
-        slide,
-        x2,
-        bottom + Inches(0.3),
-        w2,
-        [
+    common = (
+        "Coinciden en casi todo.",
+        f"{g['both'].cells} celdas y {meur(g['both'].production)} son comunes a las dos decisiones.",
+    )
+    if equal_exigency:
+        items = [
+            common,
             (
-                "Coinciden en casi todo.",
-                f"{g['both'].cells} celdas y {meur(g['both'].production)} son comunes a las dos decisiones.",
+                "Lo que el HRI saca.",
+                f"{g['only_b2'].cells} celdas ({meur(g['only_b2'].production)}), con b2 de {es(g['only_b2'].b2_pct, 2)} % y HRI de "
+                f"{es(g['only_b2'].hri_pct, 2)} %.",
             ),
+            (
+                "Lo que el HRI mete.",
+                f"{g['only_hri'].cells} celdas ({meur(g['only_hri'].production)}): su b2 es alto ({es(g['only_hri'].b2_pct, 2)} %) pero "
+                f"su HRI moderado ({es(g['only_hri'].hri_pct, 2)} %).",
+            ),
+            (
+                "Este intercambio es todo el efecto del indicador.",
+                f"{delta_pct(r['equal'].production, r['b2'].production)} de producción con el mismo HRI; el b2 sube de "
+                f"{es(r['b2'].b2_pct, 2)} % a {es(r['equal'].b2_pct, 2)} %.",
+            ),
+        ]
+    else:
+        items = [
+            common,
             (
                 "Lo que el HRI deja fuera.",
                 f"{g['only_b2'].cells} celdas ({meur(g['only_b2'].production)}). Con un b2 de {es(g['only_b2'].b2_pct, 2)} % caben "
@@ -452,9 +483,12 @@ def slide_cells(prs, r: dict, img: Path, period: str) -> None:
                 f"{g['only_hri'].cells} celdas ({meur(g['only_hri'].production)}) con un b2 alto ({es(g['only_hri'].b2_pct, 2)} %) y "
                 f"un HRI moderado ({es(g['only_hri'].hri_pct, 2)} %).",
             ),
-        ],
-        size=12,
-    )
+            (
+                "Aquí se mezclan dos efectos.",
+                "El indicador y un objetivo más exigente. La diapositiva siguiente deja solo el primero.",
+            ),
+        ]
+    _bullets(slide, x2, bottom + Inches(0.3), w2, items, size=12)
 
 
 def slide_out_of_time(prs, r: dict, period: str) -> None:
@@ -592,6 +626,9 @@ def build(runs_dir: Path, out_path: Path, segment: str, population: str, period:
         "production": save_chart(chart_production(r), img / "produccion.png"),
         "bridge": save_chart(chart_bridge(r), img / "descomposicion.png") if r["equal"] else None,
         "cells": save_chart(chart_cells(r), img / "celdas.png"),
+        "cells_equal": save_chart(chart_cells(r, "in_equal"), img / "celdas_igual_exigencia.png")
+        if r["equal"]
+        else None,
     }
     prs = Presentation()
     prs.slide_width, prs.slide_height = W, H
@@ -603,6 +640,8 @@ def build(runs_dir: Path, out_path: Path, segment: str, population: str, period:
     if charts["bridge"]:
         slide_bridge(prs, r, charts["bridge"], period)
     slide_cells(prs, r, charts["cells"], period)
+    if charts["cells_equal"]:
+        slide_cells(prs, r, charts["cells_equal"], period, equal_exigency=True)
     slide_out_of_time(prs, r, period)
     slide_closing(prs, r)
     out_path.parent.mkdir(parents=True, exist_ok=True)

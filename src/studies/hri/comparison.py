@@ -141,7 +141,7 @@ def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B") -> dict
     cell_hri = booked["h_num_h6_boo"] / booked["h_den_h6_boo"]
     return {
         "variables": variables,
-        "surface": surface.assign(in_b2=in_b2, in_hri=in_hri),
+        "surface": surface.assign(in_b2=in_b2, in_hri=in_hri, in_equal=False if in_equal is None else in_equal),
         "population": value_cells(surface.assign(oa_amt_h0=surface["oa_amt_h0_boo"]), "population"),
         "actual_b2_pct": _rate(booked["todu_30ever_h6_boo"].sum(), booked["todu_amt_pile_h6_boo"].sum(), 700),
         "actual_hri_pct": _rate(booked["h_num_h6_boo"].sum(), booked["h_den_h6_boo"].sum(), 100),
@@ -155,6 +155,14 @@ def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B") -> dict
             "both": value_cells(surface[in_b2 & in_hri], "both"),
             "only_b2": value_cells(surface[in_b2 & ~in_hri], "only_b2"),
             "only_hri": value_cells(surface[~in_b2 & in_hri], "only_hri"),
+        },
+        # Against the equal-exigency decision: the cells the indicator alone moves.
+        "groups_equal": None
+        if in_equal is None
+        else {
+            "both": value_cells(surface[in_b2 & in_equal], "both"),
+            "only_b2": value_cells(surface[in_b2 & ~in_equal], "only_b2"),
+            "only_hri": value_cells(surface[~in_b2 & in_equal], "only_hri"),
         },
         "rank_correlation": float(cell_b2.corr(cell_hri, method="spearman")),
         "booked_cells": len(booked),
