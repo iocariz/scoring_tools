@@ -95,7 +95,22 @@ def shrink_booked_summary(
     counts = booked[booked[RISK_DEN].notna()].groupby(variables).size().rename("_loans").reset_index()
     cells = booked_summary[variables].merge(counts, on=variables, how="left", validate="one_to_one")
 
+    eligible_without_count = cells["_loans"].isna() & (booked_summary[RISK_DEN + Suffixes.BOOKED].to_numpy() > 0)
+    if eligible_without_count.any():
+        # A cell with exposure has loans: a missing count means the keys did not join, and the
+        # cell would silently take the pure prior.
+        raise ValueError(
+            f"Booked risk shrinkage: {int(eligible_without_count.sum())} cell(s) with exposure have no loan count "
+            "(grid keys of the booked summary and the booked loans do not match)."
+        )
+
     model_variables = risk_inference.get("model_variables") or variables
+    blind_to = [v for v in variables if v not in model_variables]
+    if blind_to:
+        logger.warning(
+            f"Booked risk shrinkage: the risk model does not use {blind_to}, so the prior is the same across "
+            "those bins and thin cells lose part of that structure."
+        )
     scored = calculate_B2(
         booked_summary[variables].copy(),
         risk_inference["best_model_info"]["model"],

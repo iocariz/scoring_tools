@@ -126,7 +126,51 @@ class TestWiring:
         from src.model import inference_optimized
         from src.pipeline import cutoff_optimization
 
-        assert "booked_risk_shrinkage_strength=settings.booked_risk_shrinkage_strength" in inspect.getsource(
+        assert "booked_risk_shrinkage_strength=_booked_shrinkage_strength(settings)" in inspect.getsource(
             cutoff_optimization
         )
         assert "shrink_booked_summary" in inspect.getsource(inference_optimized.run_optimization_pipeline)
+
+
+class TestWhereItApplies:
+    @staticmethod
+    def _settings(**overrides):
+        from src.core.config import PreprocessingSettings
+
+        values = {
+            "keep_vars": ["mis_date"],
+            "indicators": ["oa_amt", "oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6", "h_num_h6", "h_den_h6"],
+            "segment_filter": "seg_a",
+            "date_ini_book_obs": "2024-01-01",
+            "date_fin_book_obs": "2024-12-01",
+            "variables": ["sc_octroi_new_clus", "new_efx_clus"],
+            "octroi_bins": [0.0, 1.0, 2.0],
+            "efx_bins": [0.0, 1.0, 2.0],
+            "mr_reoptimize_cutoffs": False,
+        }
+        values.update(overrides)
+        return PreprocessingSettings(**values)
+
+    def test_off_and_on(self):
+        from src.pipeline.cutoff_optimization import _booked_shrinkage_strength
+
+        assert _booked_shrinkage_strength(self._settings()) == 0.0
+        assert _booked_shrinkage_strength(self._settings(booked_risk_shrinkage_strength=25.0)) == 25.0
+
+    def test_ignored_when_the_run_optimises_hri(self):
+        from src.pipeline.cutoff_optimization import _booked_shrinkage_strength
+
+        settings = self._settings(booked_risk_shrinkage_strength=25.0, risk_indicator="hri_h6", optimum_hri=1.0)
+
+        assert _booked_shrinkage_strength(settings) == 0.0
+
+    def test_a_cell_with_exposure_and_no_loan_count_is_an_error(self):
+        from src.model.booked_shrinkage import shrink_booked_summary
+
+        summary = pd.DataFrame({"v0": [1], "v1": [1], NUM: [1.0], DEN: [100.0]})
+        loans = pd.DataFrame(
+            {"v0": [9], "v1": [9], "status_name": ["booked"], "todu_30ever_h6": [0.0], "todu_amt_pile_h6": [50.0]}
+        )
+
+        with pytest.raises(ValueError, match="no loan count"):
+            shrink_booked_summary(summary, loans, {"best_model_info": {"model": None}, "features": []}, VARIABLES, 25.0)
