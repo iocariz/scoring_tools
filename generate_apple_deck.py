@@ -839,27 +839,28 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
     # them up (the baseline is NOT the grid). Said in a table, where it can be read across.
     _text(slide, MARGIN, y3, w, Inches(0.3), "How to read the first three rows", size=12.5, bold=True)
     reading = reference_rows_table(meta)
-    reading_row_h = 0.4
+    reading_row_h = 0.52
     _table(
         slide,
         MARGIN,
         y3 + Inches(0.32),
         w,
         reading,
-        col_w=[2.3, 5.0, 4.0],
+        col_w=[1.5, 3.7, 3.2, 3.9],
         row_h=reading_row_h,
         font_pt=10,
+        header_h=0.32,
         text_columns=True,
     )
-    y4 = y3 + Inches(0.32 + reading_row_h * len(reading)) + Inches(0.12)
+    y4 = y3 + Inches(0.32 + 0.32 + reading_row_h * (len(reading) - 1)) + Inches(0.1)
     _text(
         slide,
         MARGIN,
         y4,
         w,
         H - y4 - Inches(0.15),
-        f"The difference between '{TODAY_SAME_BASE}' and the grid row is the effect of the grid alone. Online's rates "
-        f"always come from {stores_today}; the grid rows add the reject-inference margin on its own book."
+        f"The difference between '{TODAY_SAME_BASE}' and the grid row is the effect of the grid alone. Online's "
+        f"approval and booking rates always come from {stores_today}."
         f"{unscored_note}",
         size=10,
         color=MUTED,
@@ -868,7 +869,14 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
 
 
 def reference_rows_table(meta: dict) -> list[list[str]]:
-    """Period, demand and decision rule behind the three reference rows of the scenario tables."""
+    """Period, demand, decision rule and source of the risk figure behind the three reference
+    rows of the scenario tables.
+
+    The risk column answers the question the business asked: the baseline's store risk is NOT
+    an observation of the scored months (their contracts have no outcomes yet). It is their book
+    valued by score and rescaled to the level stores realized on the mature window, so it equals
+    the measured figure by construction.
+    """
     window = span(meta["online_desde"], meta["online_hasta"])
     scored = span(meta["tienda_desde"], meta["tienda_hasta"])
     drift = float(meta.get("online_factor_riesgo", 1.0) or 1.0)
@@ -878,15 +886,30 @@ def reference_rows_table(meta: dict) -> list[list[str]]:
         online_now += f", its current volume ({span(volume_from, volume_to)})"
     if abs(drift - 1) > 1e-9:
         online_now += f" and its risk ×{ac.num(drift, 2)}"
+    stores_level = ac.num(meta["riesgo_tienda_realizado_pct"], 2, "%")
+    drift_txt = f" ×{ac.num(drift, 2)}" if abs(drift - 1) > 1e-9 else ""
     return [
-        ["Row", "Period and demand", "Decision applied"],
-        [TODAY_MEASURED, f"Online and stores, {window}", "The actual one then: what happened"],
+        ["Row", "Period and demand", "Decision applied", "Where its risk comes from"],
+        [
+            TODAY_MEASURED,
+            f"Online and stores, {window}",
+            "The actual one then: what happened",
+            "Observed: the defaults of those contracts",
+        ],
         [
             TODAY_SAME_BASE,
             f"Stores {scored}; {online_now}",
             "Today's actual one: the internal score in stores, the engine's decisions in Online",
+            f"Stores: set to their measured {stores_level} (the {scored} contracts have no outcomes yet). "
+            f"Online: its measured risk{drift_txt}",
         ],
-        ["Online grid in both", f"Same as {TODAY_SAME_BASE}", "The Equifax grid in both channels"],
+        [
+            "Online grid in both",
+            f"Same as {TODAY_SAME_BASE}",
+            "The Equifax grid in both channels",
+            "By EFX score, from Online's curve: stores imputed at that level, Online with the selection "
+            f"margin{drift_txt}",
+        ],
     ]
 
 

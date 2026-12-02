@@ -298,6 +298,7 @@ class TestReferenceRowsTable:
         "online_factor_riesgo": 1.15,
         "online_volumen_desde": "2026-03-01",
         "online_volumen_hasta": "2026-11-01",
+        "riesgo_tienda_realizado_pct": 3.7413,
     }
 
     def test_three_rows_say_period_and_decision(self):
@@ -305,11 +306,20 @@ class TestReferenceRowsTable:
 
         header, measured, baseline, grid = reference_rows_table(self.META)
 
-        assert header == ["Row", "Period and demand", "Decision applied"]
+        assert header == ["Row", "Period and demand", "Decision applied", "Where its risk comes from"]
         assert measured[0] == "Measured" and "what happened" in measured[2]
         assert baseline[0] == "Baseline" and "internal score in stores" in baseline[2]
         assert "×1.15" in baseline[1] and "current volume" in baseline[1]
         assert grid[1] == "Same as Baseline" and "Equifax grid" in grid[2]
+
+    def test_risk_column_says_the_baseline_store_risk_is_not_an_observation(self):
+        from generate_apple_deck import reference_rows_table
+
+        _, measured, baseline, grid = reference_rows_table(self.META)
+
+        assert measured[3].startswith("Observed")
+        assert "set to their measured 3.74%" in baseline[3] and "no outcomes yet" in baseline[3]
+        assert "×1.15" in baseline[3] and "Online's curve" in grid[3]
 
     def test_without_drift_or_current_volume_it_does_not_claim_them(self):
         from generate_apple_deck import reference_rows_table
