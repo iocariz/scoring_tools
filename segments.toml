@@ -25,15 +25,17 @@
 segment_filters = [
     "direct/consolidation/known/nopremium/a-f",
     "direct/consolidation/known/premium",
+    "direct/consolidation/new",
     "direct/pl/known/nopremium/a-b",
     "direct/pl/known/nopremium/c-d",
     "direct/pl/known/nopremium/e-f",
     "direct/pl/known/precon",
+    "direct/pl/known/premium",
     "direct/pl/new"
 ]
 
 [reporting_supersegments.direct-pl-known-premium-precon]
-segment_filters = ["direct/pl/known/precon"]
+segment_filters = ["direct/pl/known/precon","direct/pl/known/premium"]
 bin_edges.income_bin = [-inf, 2000.0, inf]
 
 [reporting_supersegments.direct-consolidation]
@@ -56,12 +58,20 @@ reporting_supersegment = "direct-consolidation"
 modelling_supersegment = "direct"
 baseline_mode = true
 
+[segments.direct-conso-new]
+segment_filter = "direct/consolidation/new"
+reporting_supersegment = "direct-consolidation"
+modelling_supersegment = "direct"
+baseline_mode = true
+dq_min_booked_ratio = 0.005  # new customers book under 1% of demand (0.7% on the 2026-12 extract)
+
 [reporting_supersegments.direct-pl-new]
 segment_filters = ["direct/pl/new"]
 bin_edges.income_bin = [-inf, 2000.0, inf]
 
 [segments.direct-pl-new]
 segment_filter = "direct/pl/new"
+dq_min_booked_ratio = 0.005  # new customers book under 1% of demand (0.9% on the 2026-12 extract)
 optimum_risk = 1.2  # CHANGED (was 1.1)
 risk_step = 0.1
 reporting_supersegment = "direct-pl-new"
@@ -101,6 +111,16 @@ reporting_supersegment = "direct-pl-known-no-premium"
 modelling_supersegment = "direct"
 min_risk = 0.8
 max_risk = 1.5
+
+[segments.direct-pl-known-premium]
+segment_filter = "direct/pl/known/premium"
+optimum_risk = 1.4
+risk_step = 0.1
+reporting_supersegment = "direct-pl-known-premium-precon"
+modelling_supersegment = "direct"
+min_risk = 0.8
+max_risk = 1.4
+
 
 [segments.direct-pl-known-premium-precon]
 segment_filter = "direct/pl/known/precon"
