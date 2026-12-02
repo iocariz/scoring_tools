@@ -423,6 +423,11 @@ class PreprocessingSettings(BaseModel):
     # that always halt. Relax with the `--allow-dq-warnings` CLI flag or `dq_allow_warnings=true` in
     # config (proceed past soft warnings); use `--skip-dq-checks` to skip DQ entirely.
     dq_allow_warnings: bool = False
+    # Booked / demand ratio below which the DQ gate FAILS (a failure is not relaxed by
+    # dq_allow_warnings). 1% by default. New-customer segments book less than that by nature:
+    # lower it per segment in segments.toml rather than skipping every check. Between this and 5%
+    # the check is a warning.
+    dq_min_booked_ratio: float = Field(default=0.01, ge=0, le=1)
     fixed_cutoffs: dict[str, Any] | None = None
     baseline_mode: bool = False
     base_scenario_only: bool = False

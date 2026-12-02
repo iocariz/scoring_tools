@@ -605,3 +605,51 @@ class TestValidateDataOrFail:
         settings = _make_settings(keep_vars=["oa_amt"], indicators=["oa_amt"])
         report = validate_data_or_fail(df, settings)
         assert report.is_valid
+
+
+class TestConfigurableMinimumBookedRatio:
+    """New-customer segments book under 1% of demand by nature (0.9% and 0.7% on the 2026-12
+    extract). The 1% minimum was hard-coded and failure-tier, so the only way to run them was to
+    skip every data-quality check."""
+
+    @staticmethod
+    def _demand(n_booked: int, n_total: int) -> pd.DataFrame:
+        return pd.DataFrame({"status_name": ["booked"] * n_booked + ["rejected"] * (n_total - n_booked)})
+
+    def test_default_minimum_still_fails_below_one_percent(self):
+        from src.data.data_quality import check_booked_ratio
+
+        result = check_booked_ratio(self._demand(9, 1000))
+        assert result.status.value == "failed"
+        assert "minimum: 1.0%" in result.message
+
+    def test_lower_minimum_turns_the_failure_into_a_warning(self):
+        """Still below the 5% warning level: the analyst sees it and needs --allow-dq-warnings."""
+        from src.data.data_quality import check_booked_ratio
+
+        result = check_booked_ratio(self._demand(9, 1000), min_ratio_fail=0.005)
+        assert result.status.value == "warning"
+
+    def test_still_fails_below_the_configured_minimum(self):
+        from src.data.data_quality import check_booked_ratio
+
+        result = check_booked_ratio(self._demand(4, 1000), min_ratio_fail=0.005)
+        assert result.status.value == "failed"
+        assert "minimum: 0.5%" in result.message
+
+    def test_setting_default_bounds_and_wiring(self):
+        import inspect
+
+        import pytest
+        from pydantic import ValidationError
+
+        from src.core.config import PreprocessingSettings
+        from src.data import data_quality
+        from src.pipeline.segment_runner import _RESIM_ALLOWED_CHANGES
+
+        assert PreprocessingSettings.model_fields["dq_min_booked_ratio"].default == 0.01
+        for bad in (-0.1, 1.5):
+            with pytest.raises(ValidationError):
+                PreprocessingSettings.model_validate({"dq_min_booked_ratio": bad})
+        assert "min_ratio_fail=settings.dq_min_booked_ratio" in inspect.getsource(data_quality.run_data_quality_checks)
+        assert "dq_min_booked_ratio" in _RESIM_ALLOWED_CHANGES  # resimulation runs no DQ

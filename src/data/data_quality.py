@@ -448,7 +448,7 @@ def check_booked_ratio(
         return CheckResult(
             name="Booked Ratio",
             status=CheckStatus.FAILED,
-            message=f"Very low booked ratio: {ratio:.1%} (minimum: {min_ratio_fail:.0%})",
+            message=f"Very low booked ratio: {ratio:.1%} (minimum: {min_ratio_fail:.1%})",
             details=details,
         )
     elif ratio < min_ratio_warn:
@@ -560,7 +560,7 @@ def run_data_quality_checks(
     report.add(check_date_range(scoped, "mis_date", date_ini, date_fin))
     report.add(check_numeric_outliers(scoped, indicators))
     report.add(check_indicator_values(scoped, indicators))
-    report.add(check_booked_ratio(df, segment_filter=segment_filter))
+    report.add(check_booked_ratio(df, segment_filter=segment_filter, min_ratio_fail=settings.dq_min_booked_ratio))
     report.add(check_duplicate_rows(scoped))
 
     if verbose:

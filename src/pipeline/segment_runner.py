@@ -72,7 +72,15 @@ def _config_hash(settings) -> str:
 #: DQ escape hatch (it only relaxes the fail-closed gate; resimulation runs no DQ). Every other field —
 #: including CLI overrides such as --baseline — shapes the population, risk surface or frontier reloaded.
 _RESIM_ALLOWED_CHANGES = frozenset(
-    {"optimum_risk", "optimum_hri", "risk_step", "log_level", "base_scenario_only", "dq_allow_warnings"}
+    {
+        "optimum_risk",
+        "optimum_hri",
+        "risk_step",
+        "log_level",
+        "base_scenario_only",
+        "dq_allow_warnings",
+        "dq_min_booked_ratio",
+    }
 )
 
 
