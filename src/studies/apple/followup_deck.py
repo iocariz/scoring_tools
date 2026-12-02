@@ -542,7 +542,7 @@ def slide_scenarios(prs, picks: pd.DataFrame, sens: pd.DataFrame, f: dict, perio
     shifted = f"{target:g}% · parrilla desplazada"
     rows = [["Apple total (caso central)", "aprobación", "producción", "riesgo"]]
     for label, key in (
-        ("Hoy, con la demanda actual", SAME_BASE_LABEL),
+        ("Base: política actual, demanda de hoy", SAME_BASE_LABEL),
         ("Parrilla de Online en ambos canales", "Parrilla Online en ambos canales"),
         (f"Objetivo {es(target, 0)}%: parrilla {p3.loc[shifted, 'corte']}", shifted),
     ):

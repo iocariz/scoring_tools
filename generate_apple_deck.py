@@ -667,7 +667,6 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
             [
                 row.escenario.replace(f" · {SINGLE_CUTOFF}", " · single")
                 .replace(f" · {SHIFTED_GRID}", " · shifted")
-                .replace(TODAY_SAME_BASE, "Today, current demand")
                 .replace(CURRENT_GRID, "Online grid (both)"),
                 str(row.corte).replace(" points", "p"),
                 pct_or_dash(row.ta_score_pct),
@@ -691,12 +690,12 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
             f"demand ({money(same_prod)} → {money(base_prod)}). Volume accounts for "
             f"{'+' if same_prod >= today_prod else '−'}{money(abs(same_prod - today_prod))}: store demand in "
             f"{stores_window} runs {ac.num(meta.get('demanda_tienda_vs_ventana_pct', float('nan')), 0)}% above the "
-            f"'today' window, and Online's since "
+            f"measured window, and Online's since "
             f"{month_label(meta.get('online_volumen_desde', meta['online_hasta']))} "
             f"{ac.num(meta.get('online_volumen_vs_ventana_pct', 0.0), 0)}% above."
         )
     else:
-        split = f"The gap is the stores gain, measured on {stores_window} against the full 'today' window."
+        split = f"The gap is the stores gain, measured on {stores_window} against the full measured window."
     # Scenario rows carry the reject-inference uplift, which also falls on Online's own
     # book; the 'today' rows are realized. Said explicitly, or the table sells a basis
     # difference as an effect of the grid.
@@ -712,7 +711,7 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
     )
     if pd.notna(same_risk) and pd.notna(grid_today_basis) and pd.notna(ri_margin):
         ri_note = (
-            "\n\nReading the risk column: 'Today (measured)' is realized risk."
+            "\n\nRisk column: 'Measured' is realized risk."
             f"{drift_note} Grid rows also include the reject-inference margin (+{ac.num(ri_margin, 2)} pp on Online's "
             "own book). On the same basis the current grid changes risk by "
             f"{grid_today_basis - same_risk:+.2f} pp; the table shows {base_risk - same_risk:+.2f} pp."
@@ -754,8 +753,8 @@ def slide_frontier(prs, img: Path, picks: pd.DataFrame, meta: dict, period: str 
         y + Inches(3.40),
         Inches(4.75),
         Inches(2.3),
-        f"{SYSTEM_APPROVAL}: demand the engine lets through — (OK + RV) today; under a grid, demand above the "
-        "cutoff that no other rule rejects.\n\n"
+        f"'{TODAY_MEASURED}': what the current policy produced over the mature window. '{TODAY_SAME_BASE}': the same "
+        "policy at today's demand, the row every scenario is compared with.\n\n"
         "Shifting the current grid keeps its shape (looser for the better groups) and gives slightly higher "
         f"system approval at the same risk.{ri_note}",
         size=10.5,
@@ -776,8 +775,6 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
     targets = sorted(picks["escenario"].str.extract(r"^(\d+(?:\.\d+)?)%")[0].dropna().astype(float).unique())
     wanted = [TODAY_MEASURED, TODAY_SAME_BASE, CURRENT_GRID] + [f"{t:g}% · {SHIFTED_GRID}" for t in targets]
     short = {
-        TODAY_MEASURED: "Today (measured)",
-        TODAY_SAME_BASE: "Today, current demand",
         CURRENT_GRID: "Online grid in both",
     }
     sel = picks.set_index("escenario").reindex([w for w in wanted if w in set(picks["escenario"])])
@@ -829,7 +826,7 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
     same_risk = sel.loc[TODAY_SAME_BASE, "online_riesgo_pct"] if TODAY_SAME_BASE in sel.index else float("nan")
     if unscored_n and pd.notna(same_risk):
         unscored_note = (
-            f"\nOnline's 'Today, current demand' risk ({pct_or_dash(same_risk, 2)}) is slightly below its measured "
+            f"\nOnline's '{TODAY_SAME_BASE}' risk ({pct_or_dash(same_risk, 2)}) is slightly below its measured "
             f"{pct_or_dash(measured_risk, 2)} times that factor. The reason is {unscored_n} contracts booked without "
             f"an Equifax call ({ac.num(meta['online_contratados_sin_efx_produccion_pct'], 2, '%')} of production, "
             f"{ac.num(meta['online_contratados_sin_efx_riesgo_pct'], 1, '%')} realized risk): they count in the measured "
@@ -843,9 +840,11 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
         y3,
         w,
         H - y3 - Inches(0.2),
-        f"Stores: 'Today (measured)' is the {stores_today} window with the internal score; every other row is "
-        f"{stores_scored}, the only period with an EFX score.\n"
-        f"Online: its rates always come from {stores_today}. Outside 'Today (measured)' its volume is the current "
+        f"'{TODAY_MEASURED}' is what the current policy produced over {stores_today}. '{TODAY_SAME_BASE}' is the same "
+        "policy at today's demand: the row every scenario is compared with.\n"
+        f"Stores: '{TODAY_MEASURED}' uses the internal score; every other row is {stores_scored}, the only period "
+        "with an EFX score.\n"
+        f"Online: its rates always come from {stores_today}. Outside '{TODAY_MEASURED}' its volume is the current "
         f"run-rate and its risk is multiplied by {ac.num(float(meta.get('online_factor_riesgo', 1.0) or 1.0), 2)} "
         "(drift at equal score); the grid rows add the reject-inference margin on its own book."
         f"{unscored_note}",
@@ -938,7 +937,7 @@ def slide_closing(prs, meta: dict, facts: dict) -> None:
                 f"Only {facts['stores_window']} in stores.",
                 f"Their own seasonality is already measured, but a {n}-month mix may not be representative, and "
                 f"store demand runs {ac.num(meta.get('demanda_tienda_vs_ventana_pct', float('nan')), 0)}% above the "
-                "average of the 'today' window: part of the improvement versus what was measured is volume, not grid.",
+                "average of the measured window: part of the improvement versus what was measured is volume, not grid.",
             ),
         ],
         size=12,
@@ -980,7 +979,7 @@ def slide_definitions(prs, breakdown: pd.DataFrame, columns: dict[str, str], met
         light_note = (
             f"The extract carries them for stores from {month_label(st_from)}"
             + (f" and for Online from {month_label(on_from)} (outside the Online window)" if on_from else "")
-            + f"; the stores 'today' window has them in {n_months} of its 12 months, so its system approval is a "
+            + f"; the stores measured window has them in {n_months} of its 12 months, so its system approval is a "
             "blend. Online's own unscored rejections have always been in its base."
         )
     else:

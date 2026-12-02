@@ -73,7 +73,7 @@ Con eso, el total Apple queda así:
 
 | | aprobación del sistema | producción | riesgo |
 |---|---:|---:|---:|
-| Hoy, con la demanda actual | 52,4% | 18,0 M€/mes | 4,31% |
+| Base: política actual con la demanda de hoy | 52,4% | 18,0 M€/mes | 4,31% |
 | Parrilla de Online en ambos canales | 56,6% | 20,3 M€/mes | 4,19% |
 | Objetivo 4%: parrilla +4 puntos | 55,6% | 20,0 M€/mes | 4,00% |
 

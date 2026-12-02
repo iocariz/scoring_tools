@@ -44,8 +44,12 @@ BAR_MAX_PX = 24
 
 # Scenario labels as the deck renders them (the study writes Spanish labels; the deck
 # translates them once, on load, and every chart matches on these).
-TODAY_MEASURED = "Today (measured)"
-TODAY_SAME_BASE = "Today, at current demand"
+# Both rows are the CURRENT policy. "Measured" is what it actually produced over the mature
+# window; "Baseline" is that policy at today's demand, the row every scenario is compared
+# with. They were "Today (measured)" / "Today, at current demand": two "today" rows that
+# readers could not tell apart (business feedback, 2026-12-02).
+TODAY_MEASURED = "Measured"
+TODAY_SAME_BASE = "Baseline"
 CURRENT_GRID = "Online grid in both channels"
 SINGLE_CUTOFF = "single cutoff"
 SHIFTED_GRID = "shifted grid"
@@ -445,7 +449,7 @@ def chart_scenario_frontier(ladder: pd.DataFrame, picks: pd.DataFrame) -> plt.Fi
             zorder=6,
         )
         ax.annotate(
-            f"today, measured: {num(m['ta_score_pct'], 1, '%')} system approval",
+            f"measured: {num(m['ta_score_pct'], 1, '%')} system approval",
             (m["riesgo_total_pct"], m["ta_score_pct"]),
             textcoords="offset points",
             xytext=(14, -16),

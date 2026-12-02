@@ -62,6 +62,10 @@
 > actual** de Online: la demanda por mes efectivo de mar-oct 2026 va un 18% por encima de la ventana (con mar-sep era un 23%;
 > octubre es un mes fuerte de Online y suma más meses efectivos que demanda). Online pesa algo menos en el total: titular
 > +3,5 pp / +2,3 M€/mes, riesgo 4,19% frente a 4,31%; el 4% pide ahora **+4 puntos** (antes +5) y el 3,5%, +16 (antes +17).
+>
+> **02-12-2026 (tarde), nombres de las filas:** "Hoy, medido en la ventana" pasa a **"Medido (mar-25 → feb-26)"** y "Hoy, con la
+> demanda actual" a **"Base: política actual con la demanda de hoy"**. Eran dos filas "hoy" que no se distinguían; las cifras no
+> cambian. En el deck: *Measured* y *Baseline*.
 
 **Asunto:** Apple — Score Equifax en tienda: resultados y escenarios
 **Adjunto:** `output/apple_deck/Apple_EFX_Study.pptx` (en inglés)
@@ -84,7 +88,7 @@ Ya está el estudio, actualizado con octubre en los dos canales (tienda lleva ya
 
 **Demanda no finalizada.** La que el motor aprueba y el cliente cancela. Cuenta en el denominador y no en el numerador, igual que un rechazo. En los escenarios, cada solicitud que pasa el corte convierte a la tasa real de contratación de su decisión, así que el modelo asume que se cancela igual que hoy: una parrilla más laxa no recupera cancelaciones. En la corrección por selección (reject inference) no cuenta ni como aceptada ni como rechazada, de modo que no infla el recargo. Lo mismo vale para la aprobada y rechazada en una fase posterior.
 
-**Rechazada en estudio ligero.** La que se rechaza antes del estudio completo: no se llama a la API de Equifax y no tiene score. Cuenta en el denominador como cualquier rechazo, pero nunca es candidata a entrar por la parrilla ni se le imputa riesgo. En tienda está en la base desde julio de 2025 —la ventana de "hoy" la lleva en 8 de sus 12 meses, así que su TA es una mezcla— y Online siempre ha llevado una población equivalente (4,1% de su demanda).
+**Rechazada en estudio ligero.** La que se rechaza antes del estudio completo: no se llama a la API de Equifax y no tiene score. Cuenta en el denominador como cualquier rechazo, pero nunca es candidata a entrar por la parrilla ni se le imputa riesgo. En tienda está en la base desde julio de 2025 —la ventana medida la lleva en 8 de sus 12 meses, así que su TA es una mezcla— y Online siempre ha llevado una población equivalente (4,1% de su demanda).
 
 Dónde acaba cada euro solicitado:
 
@@ -169,12 +173,12 @@ Tienda es el 28% de la demanda pero el 51% de la exposición, porque convierte e
 
 ## 3. Escenarios de riesgo global Apple
 
-Apple en total (Online + tienda, run-rate mensual):
+Apple en total (Online + tienda, run-rate mensual). Las dos primeras filas son la política vigente: **Medido** es lo que produjo de verdad en la ventana madura, y **Base** es esa misma política con la demanda de hoy, que es contra lo que se compara cada escenario.
 
 | objetivo | aprobación del sistema | tasa de contratación | producción | riesgo | parrilla |
 |---|---:|---:|---:|---:|---|
-| Hoy, medido en la ventana | 54,8% | 29,0% | 15,3 M€/mes | 3,99% | vigente |
-| Hoy, con la demanda actual | 52,4% | 27,3% | 18,0 M€/mes | 4,31% | vigente |
+| Medido (mar-25 → feb-26) | 54,8% | 29,0% | 15,3 M€/mes | 3,99% | vigente |
+| Base: política actual con la demanda de hoy | 52,4% | 27,3% | 18,0 M€/mes | 4,31% | vigente |
 | Parrilla de Online en ambos canales | 56,6% | 30,8% | 20,3 M€/mes | 4,19% | vigente |
 | 2,5% | 32,4% | 18,1% | 11,9 M€/mes | 2,48% | +41 puntos |
 | 3,0% | 43,2% | 23,9% | 15,8 M€/mes | 2,97% | +28 puntos |
@@ -185,15 +189,15 @@ Y separado por canal:
 
 | escenario | e-commerce: aprobación | contratación | producción/mes | riesgo | tienda: aprobación | contratación | producción/mes | riesgo |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Hoy, medido en la ventana | 51,9% | 20,9% | 8,4 M€ | 4,18% | 64,1% | 55,1% | 6,9 M€ | 3,74% |
-| Hoy, con la demanda actual | 51,9% | 20,9% | 9,9 M€ | 4,77% | 53,9% | 43,7% | 8,1 M€ | 3,74% |
+| Medido (mar-25 → feb-26) | 51,9% | 20,9% | 8,4 M€ | 4,18% | 64,1% | 55,1% | 6,9 M€ | 3,74% |
+| Base: política actual con la demanda de hoy | 51,9% | 20,9% | 9,9 M€ | 4,77% | 53,9% | 43,7% | 8,1 M€ | 3,74% |
 | Parrilla de Online en ambos canales | 51,8% | 20,9% | 9,9 M€ | 4,89% | 68,9% | 56,2% | 10,4 M€ | 3,52% |
 | 2,5% | 28,1% | 11,4% | 5,4 M€ | 2,77% | 43,3% | 35,3% | 6,5 M€ | 2,24% |
 | 3,0% | 38,2% | 15,4% | 7,3 M€ | 3,34% | 55,9% | 45,6% | 8,4 M€ | 2,65% |
 | 3,5% | 46,1% | 18,6% | 8,8 M€ | 3,97% | 64,1% | 52,3% | 9,7 M€ | 3,05% |
 | **4,0% (+4 puntos)** | **50,7%** | **20,4%** | **9,7 M€** | **4,62%** | **68,2%** | **55,6%** | **10,3 M€** | **3,41%** |
 
-En tienda, la fila "hoy, medido en la ventana" es marzo-2025 a febrero-2026 con el score interno; el resto de filas son agosto-octubre de 2026, lo único con score Equifax. En Online las tasas son siempre las de marzo-2025 a febrero-2026; fuera de la fila medida, su producción va al volumen actual y su riesgo lleva el 1,15 de deriva, y en las filas de parrilla además el recargo de la corrección por selección sobre su propia cartera (realizado 4,18%). El 4,77% de Online en la fila "hoy, con la demanda actual" es el 4,14% de su cartera con score por 1,15: 23 contratos aprobados sin llamada a Equifax (sin score; el 0,03% de la producción, con un 88,6% de mora) entran en el 4,18% medido pero no tienen tramo, así que quedan fuera de la curva y de todas las filas valoradas por tramo; la parrilla nunca podría aceptarlos.
+En tienda, la fila "Medido" es marzo-2025 a febrero-2026 con el score interno; el resto de filas son agosto-octubre de 2026, lo único con score Equifax. En Online las tasas son siempre las de marzo-2025 a febrero-2026; fuera de la fila medida, su producción va al volumen actual y su riesgo lleva el 1,15 de deriva, y en las filas de parrilla además el recargo de la corrección por selección sobre su propia cartera (realizado 4,18%). El 4,77% de Online en la fila "Base" es el 4,14% de su cartera con score por 1,15: 23 contratos aprobados sin llamada a Equifax (sin score; el 0,03% de la producción, con un 88,6% de mora) entran en el 4,18% medido pero no tienen tramo, así que quedan fuera de la curva y de todas las filas valoradas por tramo; la parrilla nunca podría aceptarlos.
 
 Las parrillas concretas (umbral de rechazo por grupo, se acepta por encima):
 
@@ -213,11 +217,11 @@ Las parrillas concretas (umbral de rechazo por grupo, se acepta por encima):
 
 **El riesgo de Online ha subido a igual score, y el estudio lo recoge con un factor.** La curva se estima sobre marzo-2025 a febrero-2026 y no lleva tendencia. Las cohortes de Online de 2026 van un 15% por encima a seis meses, y a tres meses el segundo trimestre va un 33% por encima, así que el 1,15 es el caso central y no el pesimista: con un 1,30 la parrilla vigente daría 4,50% y el 4% pediría 11 puntos de corte en vez de 4. En tienda el dato disponible, hasta julio, no muestra esa subida y no se le aplica factor.
 
-**La mayor parte de la diferencia con lo medido es volumen, no parrilla.** La parrilla vigente calca lo que el motor decide hoy en Online (acepta el 51,8% de la demanda; el motor aprobó el 51,9%), y cada solicitud aceptada convierte a la tasa de su decisión real —la misma tasa de financiación que usamos en el proceso general—, así que las tasas de Online modeladas y medidas coinciden. Los 20,3 frente a 15,3 M€/mes son +2,3 M€ por la parrilla en tienda, sobre la misma demanda, y +2,7 M€ porque los dos canales van hoy por encima de la ventana de "hoy": la demanda de tienda en agosto-octubre un 43% por encima y la de Online desde marzo de 2026 un 18%. Por eso el titular va sobre la misma base.
+**La mayor parte de la diferencia con lo medido es volumen, no parrilla.** La parrilla vigente calca lo que el motor decide hoy en Online (acepta el 51,8% de la demanda; el motor aprobó el 51,9%), y cada solicitud aceptada convierte a la tasa de su decisión real —la misma tasa de financiación que usamos en el proceso general—, así que las tasas de Online modeladas y medidas coinciden. Los 20,3 frente a 15,3 M€/mes son +2,3 M€ por la parrilla en tienda, sobre la misma demanda, y +2,7 M€ porque los dos canales van hoy por encima de la ventana medida: la demanda de tienda en agosto-octubre un 43% por encima y la de Online desde marzo de 2026 un 18%. Por eso el titular va sobre la misma base.
 
 **Tienda lleva un año endureciendo por su cuenta**: su tasa de contratación ha pasado del 55,1% (marzo-2025 a febrero-2026) al 43,7% en agosto-octubre de 2026, mientras su demanda crece. La base contra la que comparamos se está moviendo.
 
-**La base de tienda incluye desde julio de 2025 las rechazadas en estudio ligero.** Son el 8,6% de su demanda de agosto-octubre. Bajan la tasa de contratación de tienda y del total pero no tocan el riesgo: no llegan a la parrilla. Como la ventana de "hoy" solo las lleva en 8 de sus 12 meses, el 55,1% de tienda es una mezcla de bases; si se puede extraer su histórico completo, conviene rehacer esa cifra.
+**La base de tienda incluye desde julio de 2025 las rechazadas en estudio ligero.** Son el 8,6% de su demanda de agosto-octubre. Bajan la tasa de contratación de tienda y del total pero no tocan el riesgo: no llegan a la parrilla. Como la ventana medida solo las lleva en 8 de sus 12 meses, el 55,1% de tienda es una mezcla de bases; si se puede extraer su histórico completo, conviene rehacer esa cifra.
 
 **El perímetro es Apple Propio**, una sola cadena, sin APRS.
 
@@ -237,11 +241,11 @@ Iñigo
 * Los escenarios de la tabla van con la **parrilla desplazada**, no con el corte único, porque dan más TA al mismo riesgo. Las dos opciones están en el deck (slide de parrillas).
 * El objetivo del 4% va en negrita por ser el hallazgo más accionable. Hasta el 18-11 decía "sin cambios": con Online a volumen actual y riesgo × 1,15 ya no se cumple sin mover la parrilla (+4 puntos con el extracto del 02-12; +5 con el anterior). Sin el factor (`--online-risk-factor 1.0`) la parrilla vigente da 3,88% y sí se cumple.
 * Los seis avisos quitan brillo al titular, pero son las preguntas que saldrán en la sala: mejor que salgan de ti.
-* La fila "Hoy, con la demanda actual" es la política vigente evaluada sobre la misma base que los escenarios (Online con las tasas de su ventana, su volumen de mar-oct 2026 y su riesgo × 1,15; tienda en ago-oct 2026): su diferencia con la fila siguiente es el efecto puro de la parrilla. Frente a lo medido en la ventana, la parrilla da +1,8 pp y +5,0 M€, de lo que +2,7 M€ es volumen.
+* La fila "Base: política actual con la demanda de hoy" (antes "Hoy, con la demanda actual") es la política vigente evaluada sobre la misma base que los escenarios (Online con las tasas de su ventana, su volumen de mar-oct 2026 y su riesgo × 1,15; tienda en ago-oct 2026): su diferencia con la fila siguiente es el efecto puro de la parrilla. Frente a lo medido en la ventana, la parrilla da +1,8 pp y +5,0 M€, de lo que +2,7 M€ es volumen.
 * El take-up va **por decisión del motor** (`ok` 44% / `rv` 6% en Online; las que entran nuevas por score convierten como `ok`), que es la `tasa_fin` del pipeline a nivel solicitud.
 * Nombres (16-10): "aprobación del sistema" = (OK + RV) / demanda, medida hoy y simulada bajo cada parrilla; "tasa de contratación" = contratado / demanda. Negocio llama a la segunda *financing rate*; aquí se evita porque en el proceso general "tasa de financiación" (`tasa_fin`) es contratado / aprobado, o sea el take-up, y chocarían. Decidido (16-10): se queda *booking rate* / tasa de contratación. El deck llamaba antes "TA de score" a la aprobación simulada y "TA efectiva" a la contratación.
 * El 4,19% de la parrilla lleva el recargo de reject inference también sobre la cartera ya contratada de Online (+0,08 pp sobre su 4,18% realizado, antes de la deriva). Like-for-like con el 4,31%, la parrilla daría 4,09% (-0,22 pp en vez de -0,12). Se deja el conservador; el deck lo explica en la slide de la frontera.
-* Estudio ligero: pedir si el histórico de estas rechazadas existe antes de julio de 2025 en tienda y antes de mayo de 2026 en Online. Con la historia completa, la ventana de "hoy" de tienda dejaría de ser una mezcla y el índice estacional podría calcularse con toda la demanda. Hoy el índice va sin ellas (`tipotran = est1`), para no inflar la segunda mitad de 2025.
+* Estudio ligero: pedir si el histórico de estas rechazadas existe antes de julio de 2025 en tienda y antes de mayo de 2026 en Online. Con la historia completa, la ventana medida de tienda dejaría de ser una mezcla y el índice estacional podría calcularse con toda la demanda. Hoy el índice va sin ellas (`tipotran = est1`), para no inflar la segunda mitad de 2025.
 * El total de `p2_tienda_parrilla_online.csv` da 56,1% de contratación de tienda bajo la parrilla porque su take-up va por grupo de
   letra (para que ningún grupo parezca perder aceptación); el correo va con la base del canal (56,2%), que es la del titular, los
   escenarios y los 26,9 M€ de la slide 11. Diferencia 0,1 pp / 45 k€ en tres meses.
