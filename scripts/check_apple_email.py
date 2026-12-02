@@ -64,8 +64,8 @@ _SWAP_ROWS = (
 _LIGHT_CATEGORY = "intacta: rechazada en estudio ligero (sin llamada a Equifax)"
 # Scenario rows: (label in the e-mail, row in p3). The e-mail quotes the displaced grid.
 _SCENARIO_ROWS = (
-    ("Hoy, medido en la ventana", "Hoy (medido)"),
-    ("Hoy, con la demanda actual", "Hoy, con la demanda actual"),
+    ("Medido (mar-25 → feb-26)", "Hoy (medido)"),
+    ("Base: política actual con la demanda de hoy", "Hoy, con la demanda actual"),
     ("2,5%", "2.5% · parrilla desplazada"),
     ("3,0%", "3% · parrilla desplazada"),
     ("3,5%", "3.5% · parrilla desplazada"),
@@ -292,7 +292,7 @@ class EmailChecker:
     def scenarios(self) -> None:
         for label, key in _SCENARIO_ROWS:
             r = self.p3.loc[key]
-            if "Hoy" in label:
+            if key.startswith("Hoy"):  # the study's label: the e-mail's own names changed on 2026-12-02
                 grid = "vigente"
             else:
                 # "+0 puntos" se escribe "sin cambios": la parrilla vigente ya cumple ese objetivo

@@ -4,6 +4,10 @@
 > (tienda con score Equifax en agosto, septiembre y octubre de 2026). Todas las cifras salen de `output/apple_study/b1_*.csv` … `b4_*.csv`, que escribe
 > `run_apple_study.py` (funciones en `src/studies/apple/followup.py`). Este correo no tiene verificador
 > automático: si se vuelve a correr el estudio, repasar las cifras contra esos CSV antes de enviar.
+>
+> **Repasado el 02-12-2026** contra el extracto de ese día, que añade **octubre de Online**. Los puntos 1, 3 y 4 (tienda,
+> CESP, ingresos) y la tabla de deriva no cambian en ninguna cifra. Cambia el total Apple del punto 2, porque el volumen actual
+> de Online pasa a medirse sobre mar-oct 2026 (+18% sobre la ventana; con mar-sep era +23%): el 4% pide +4 puntos (antes +5).
 
 **Asunto:** RE: Apple — Score Equifax en tienda: dudas
 
@@ -11,12 +15,12 @@
 
 Hola Bernard,
 
-Te contesto punto por punto, ya con octubre de tienda incluido (tres meses con score Equifax: agosto a octubre de 2026).
+Te contesto punto por punto, ya con octubre incluido en los dos canales (tienda lleva tres meses con score Equifax: agosto a octubre de 2026).
 
 **En corto:**
 
 1. La demanda de tienda está cargada hacia los scores altos y no tiene ningún punto de concentración.
-2. La curva no lleva tendencia. En Online el riesgo a igual score va un 15% por encima de la ventana del estudio (30% en las cohortes más recientes), y ya lo he factorizado: con ese 15% el objetivo del 4% deja de cumplirse sin cambios y pide 5 puntos más de corte. En tienda el dato que tengo, hasta julio, todavía no muestra la subida.
+2. La curva no lleva tendencia. En Online el riesgo a igual score va un 15% por encima de la ventana del estudio (30% en las cohortes más recientes), y ya lo he factorizado: con ese 15% el objetivo del 4% deja de cumplirse sin cambios y pide 4 puntos más de corte. En tienda el dato que tengo, hasta julio, todavía no muestra la subida.
 3. Las operaciones con CESP son ya solo una cuarta parte de la demanda de tienda y puntúan mejor en Equifax que el resto, pero su riesgo se ha acercado al de las demás y su ingreso declarado no ordena el riesgo. La parrilla no cambia su peso en lo aceptado.
 4. Los ingresos altos con score bajo existen pero son pocos, unas 30 solicitudes al mes que hoy se aprueban. En Online, los que hay tienen cuatro veces el riesgo de su tramo de ingresos.
 
@@ -63,27 +67,27 @@ En tienda, que no tiene score histórico, el esperado va por grupo de cliente (N
 **Qué he cambiado en los escenarios.** Dos cosas, las dos en Online:
 
 - Su riesgo se multiplica por 1,15 en todas las filas simuladas (caso central). Tienda no lleva factor.
-- Entra en el total Apple con su volumen actual (marzo-septiembre de 2026, un 23% por encima del de su ventana), igual que tienda entra con el de agosto-octubre. Antes se mezclaba el volumen de Online de hace un año con el actual de tienda, y tienda pesaba de más en el riesgo total.
+- Entra en el total Apple con su volumen actual (marzo-octubre de 2026, un 18% por encima del de su ventana), igual que tienda entra con el de agosto-octubre. Antes se mezclaba el volumen de Online de hace un año con el actual de tienda, y tienda pesaba de más en el riesgo total.
 
 Con eso, el total Apple queda así:
 
 | | aprobación del sistema | producción | riesgo |
 |---|---:|---:|---:|
-| Hoy, con la demanda actual | 52,4% | 18,4 M€/mes | 4,32% |
-| Parrilla de Online en ambos canales | 56,5% | 20,7 M€/mes | 4,20% |
-| Objetivo 4%: parrilla +5 puntos | 55,2% | 20,3 M€/mes | 3,97% |
+| Base: política actual con la demanda de hoy | 52,4% | 18,0 M€/mes | 4,31% |
+| Parrilla de Online en ambos canales | 56,6% | 20,3 M€/mes | 4,19% |
+| Objetivo 4%: parrilla +4 puntos | 55,6% | 20,0 M€/mes | 4,00% |
 
 Y la sensibilidad al factor, que es lo que preguntabas:
 
 | riesgo real frente a la curva | riesgo con la parrilla vigente | para cumplir el 4% | producción |
 |---|---:|---|---:|
-| como la ventana (sin factor) | 3,88% | sin cambios | 20,7 M€/mes |
-| **Online +15% (caso central)** | **4,20%** | **parrilla +5 puntos** | **20,3 M€/mes** |
-| Online +30% | 4,52% | parrilla +12 puntos | 19,5 M€/mes |
-| Online y tienda +15% | 4,47% | parrilla +11 puntos | 19,6 M€/mes |
-| Online y tienda +30% | 5,05% | parrilla +21 puntos | 17,8 M€/mes |
+| como la ventana (sin factor) | 3,88% | sin cambios | 20,3 M€/mes |
+| **Online +15% (caso central)** | **4,19%** | **parrilla +4 puntos** | **20,0 M€/mes** |
+| Online +30% | 4,50% | parrilla +11 puntos | 19,3 M€/mes |
+| Online y tienda +15% | 4,46% | parrilla +11 puntos | 19,3 M€/mes |
+| Online y tienda +30% | 5,04% | parrilla +21 puntos | 17,5 M€/mes |
 
-Es decir: la conclusión anterior de que el 4% se cumplía sin tocar nada dependía de que el riesgo no hubiera subido. Con el +15% que ya se mide en Online hacen falta 5 puntos más de corte, a un coste pequeño (0,4 M€/mes). El +30% lo dejo como estrés, y tienda sin factor mientras no tengamos el dato; si preferís prudencia, la fila con los dos canales al +15% da la referencia.
+Es decir: la conclusión anterior de que el 4% se cumplía sin tocar nada dependía de que el riesgo no hubiera subido. Con el +15% que ya se mide en Online hacen falta 4 puntos más de corte, a un coste pequeño (0,3 M€/mes). El +30% lo dejo como estrés, y tienda sin factor mientras no tengamos el dato; si preferís prudencia, la fila con los dos canales al +15% da la referencia.
 
 ## 3. Operaciones con CESP
 
@@ -172,4 +176,4 @@ Iñigo
 * Desde el 18-11 (tarde) el factor 1,15 de Online y su volumen actual SON el caso central: `p3_escenarios_objetivo.csv`, el deck y el correo de Jenny ya los llevan (`--online-risk-factor`, `--online-window-volume` para volver atrás). La tabla de sensibilidad (`drift_sensitivity`) da factores absolutos frente a la curva, descontando el 1,15 ya aplicado.
 * Revisión de la metodología (18-11): además de la deriva y el volumen, la bajada del riesgo de tienda con la parrilla (3,74 → 3,52%) depende de los tramos 1-5 de la curva (582 contratos de Online, 467 de marzo-mayo de 2025, antes del score v3); con su riesgo a la mitad, tienda quedaría en 3,77%. Por eso el mensaje es "riesgo parecido". No está en este correo: decidir si se le cuenta a Bernard.
 * La tabla de riesgo por ingresos de Online usa la ventana (pocos contratos con score ≤ 27: 106 en 2.000-2.999 € y 38 por encima de 3.000 €). En toda la historia madura de Online hay 391 y 138, con 10,5% y 6,8% de riesgo: mismo mensaje, más muestra. No está en los CSV.
-* El titular del estudio con octubre y la base nueva: +3,4 pp de contratación y +2,3 M€/mes, riesgo 4,20% frente a 4,32% hoy; el 4% pide +5 puntos. El correo de Jenny ya está actualizado y cuadra con `scripts/check_apple_email.py`.
+* El titular del estudio con octubre y la base nueva: +3,5 pp de contratación y +2,3 M€/mes, riesgo 4,19% frente a 4,31% hoy; el 4% pide +4 puntos (extracto del 02-12, con octubre de Online). El correo de Jenny ya está actualizado y cuadra con `scripts/check_apple_email.py`.

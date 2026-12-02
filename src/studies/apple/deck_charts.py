@@ -44,8 +44,12 @@ BAR_MAX_PX = 24
 
 # Scenario labels as the deck renders them (the study writes Spanish labels; the deck
 # translates them once, on load, and every chart matches on these).
-TODAY_MEASURED = "Today (measured)"
-TODAY_SAME_BASE = "Today, at current demand"
+# Both rows are the CURRENT policy. "Measured" is what it actually produced over the mature
+# window; "Baseline" is that policy at today's demand, the row every scenario is compared
+# with. They were "Today (measured)" / "Today, at current demand": two "today" rows that
+# readers could not tell apart (business feedback, 2026-12-02).
+TODAY_MEASURED = "Measured"
+TODAY_SAME_BASE = "Baseline"
 CURRENT_GRID = "Online grid in both channels"
 SINGLE_CUTOFF = "single cutoff"
 SHIFTED_GRID = "shifted grid"
@@ -275,7 +279,7 @@ def chart_stores_swap(grid: pd.DataFrame, compact: bool = False) -> plt.Figure:
     # Verdicts are computed: a fixed text would lie as soon as the data changed sign.
     panels = [
         (f"{SYSTEM_APPROVAL} (% of € demand)", ta0, ta1, "higher approval" if ta1 >= ta0 else "lower approval"),
-        ("Imputed risk (%)", r0, r1, "less risk" if r1 <= r0 else "more risk"),
+        ("Imputed risk (%)", r0, r1, risk_verdict(r0, r1)),
     ]
     figsize = (6.8, 3.2) if compact else (10.5, 4.4)
     fig, axes = plt.subplots(1, 2, figsize=figsize)
@@ -445,7 +449,7 @@ def chart_scenario_frontier(ladder: pd.DataFrame, picks: pd.DataFrame) -> plt.Fi
             zorder=6,
         )
         ax.annotate(
-            f"today, measured: {num(m['ta_score_pct'], 1, '%')} system approval",
+            f"measured: {num(m['ta_score_pct'], 1, '%')} system approval",
             (m["riesgo_total_pct"], m["ta_score_pct"]),
             textcoords="offset points",
             xytext=(14, -16),
@@ -506,7 +510,64 @@ def chart_scenario_frontier(ladder: pd.DataFrame, picks: pd.DataFrame) -> plt.Fi
 # --------------------------------------------------------------------------- #
 # 5. Seasonality — why a month is not a month
 # --------------------------------------------------------------------------- #
+#: Relative change in imputed risk under which the chart says "similar risk". The fall in
+#: store risk under the grid rests on the weakest bins of the curve, and the deck's message
+#: is "similar, not lower": a "less risk" label on the chart contradicted the text beside it.
+SIMILAR_RISK_TOLERANCE = 0.10
+
+
+def risk_verdict(before: float, after: float) -> str:
+    """Label for a change in imputed risk: similar within the tolerance, else less / more."""
+    if before > 0 and abs(after - before) / before <= SIMILAR_RISK_TOLERANCE:
+        return "similar risk"
+    return "less risk" if after <= before else "more risk"
+
+
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def chart_score_distribution(b1: pd.DataFrame, cutoff_score: float) -> plt.Figure:
+    """Scored demand by EFX bin, stores against Online, with the cutoff for new customers.
+
+    The shape is the message: stores sit higher on the score and neither channel piles up
+    next to the cutoffs, so shifting the grid moves approval smoothly. English twin of the
+    chart in the risk-management deck (``followup_deck.chart_score_distribution``).
+    """
+    fig, ax = plt.subplots(figsize=(12.2, 4.3))
+    x = np.arange(len(b1))
+    ax.bar(x - 0.2, b1["online_demanda_pct"], 0.38, color=CURRENT, label="Online (mature window)")
+    ax.bar(x + 0.2, b1["tienda_demanda_pct"], 0.38, color=PROPOSED, label="Stores (scored months)")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{int(a)}-{int(b)}" for a, b in zip(b1["score_min"], b1["score_max"], strict=True)])
+    below = b1["score_max"] <= cutoff_score
+    edge = int(below.sum()) - 0.5
+    top = max(b1["online_demanda_pct"].max(), b1["tienda_demanda_pct"].max()) * 1.18
+    ax.set_ylim(0, top)
+    ax.axvline(edge, color=INK, linewidth=1, linestyle=(0, (4, 3)))
+    ax.text(
+        edge + 0.12, top * 0.97, f"cutoff for new customers (> {cutoff_score:.0f})", fontsize=9, color=INK, va="top"
+    )
+    ax.text(
+        edge - 0.12,
+        top * 0.97,
+        f"below it: stores {num(b1.loc[below, 'tienda_demanda_pct'].sum(), 1, '%')}\n"
+        f"Online {num(b1.loc[below, 'online_demanda_pct'].sum(), 1, '%')}",
+        fontsize=9,
+        color=MUTED,
+        va="top",
+        ha="right",
+    )
+    _style(ax, ylabel="% of scored demand", xlabel="Equifax score (the 20 bins of the curve)")
+    # Upper right: the cutoff label sits upper left, and the legend covered it.
+    ax.legend(frameon=False, fontsize=9.5, loc="upper right", ncol=2)
+    ax.set_title(
+        "Stores score higher than Online, with no pile-up at any score",
+        fontsize=13,
+        fontweight="bold",
+        loc="left",
+        pad=14,
+    )
+    return fig
 
 
 def chart_seasonality(index: pd.DataFrame) -> plt.Figure:
