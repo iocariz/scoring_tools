@@ -14,6 +14,8 @@ from loguru import logger
 from pydantic import ValidationError
 
 from src.core.config import OutputPaths
+from src.core.constants import Columns, StatusName
+from src.core.utils import calculate_annual_coef, seasonal_index
 from src.data.data_manager import DataValidationError, load_and_prepare_data
 from src.data.stress import NEUTRAL_STRESS_FACTOR
 from src.governance.lineage import build_lineage, log_run_banner, write_lineage
@@ -116,6 +118,34 @@ def _unexplained_config_changes(saved: dict, current: dict, settings) -> list[st
     return changed
 
 
+def _with_seasonal_index(settings, data: pd.DataFrame, segment: str):
+    """Settings carrying the month-of-year index for seasonal annualisation.
+
+    Estimated on the BOOKED volume of the whole loaded dataset (every segment: one index for
+    the portfolio — per-segment profiles are noise on small segments), unless the config pins
+    one. Off, pinned or not estimable (no complete calendar year) leaves the settings as they
+    are; the last case warns and the run is annualised by cohort count.
+    """
+    if not settings.annualization_seasonal_adjust or settings.annualization_seasonal_index is not None:
+        return settings
+    needed = (Columns.MIS_DATE, Columns.STATUS_NAME, Columns.OA_AMT)
+    index = None
+    if all(col in data.columns for col in needed):
+        booked = data[data[Columns.STATUS_NAME] == StatusName.BOOKED.value]
+        index = seasonal_index(booked[Columns.MIS_DATE], booked[Columns.OA_AMT])
+    if index is None:
+        logger.warning(
+            f"[{segment}] annualization_seasonal_adjust is on but no complete calendar year of booked "
+            "volume is available: production is annualised by month count."
+        )
+        return settings
+    logger.info(
+        f"[{segment}] Seasonal annualisation index (booked volume, whole portfolio): "
+        + ", ".join(f"{month}={value:.2f}" for month, value in sorted(index.items()))
+    )
+    return settings.model_copy(update={"annualization_seasonal_index": index})
+
+
 def _save_resimulation_artifacts(
     output: OutputPaths,
     data_clean: pd.DataFrame,
@@ -142,6 +172,8 @@ def _save_resimulation_artifacts(
         "annual_coef": annual_coef,
         "config_hash": _config_hash(settings),
     }
+    if settings.seasonal_index_in_use() is not None:
+        meta["seasonal_index"] = {str(month): value for month, value in settings.seasonal_index_in_use().items()}
     if config_snapshot is not None:
         meta["config_fingerprint"] = _config_fingerprint(config_snapshot)
         meta["config_snapshot"] = config_snapshot
@@ -381,6 +413,15 @@ def run_resimulation(
             f"[{segment}] This run predates the full config fingerprint: only variables, multiplier, data_path and "
             "bin edges could be verified. Re-run the full pipeline to enable the complete check."
         )
+
+    if settings.annualization_seasonal_adjust and settings.annualization_seasonal_index is None:
+        # The index was estimated on the full run's data; a resimulation must reuse it. Restored AFTER the
+        # staleness check: the fingerprint is taken before the index exists, in both runs.
+        saved_index = meta.get("seasonal_index")
+        if saved_index:
+            settings = settings.model_copy(
+                update={"annualization_seasonal_index": {int(month): float(v) for month, v in saved_index.items()}}
+            )
 
     # 4. Load data artifacts
     logger.info(f"[{segment}] Resimulation: loading artifacts...")
@@ -622,6 +663,13 @@ def run_pipeline(
             raise DataLoadError(f"[{segment}] Data error") from e
         except Exception as e:
             raise DataLoadError(f"[{segment}] Unexpected data loading error") from e
+
+        # Seasonal annualisation (default off): the index needs the data, so the main-period
+        # coefficient from the config step is recomputed here.
+        settings = _with_seasonal_index(settings, data, segment)
+        if settings.seasonal_index_in_use() is not None:
+            annual_coef = calculate_annual_coef(date_ini, date_fin, settings.seasonal_index_in_use())
+            logger.info(f"[{segment}] Seasonally adjusted annual_coef={annual_coef:.4f}")
 
         # Capture per-run data lineage / provenance (M2). Best-effort: a lineage
         # failure must never abort the pipeline (it is a diagnostic, not decisioning).
