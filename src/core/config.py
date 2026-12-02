@@ -428,6 +428,14 @@ class PreprocessingSettings(BaseModel):
     # lower it per segment in segments.toml rather than skipping every check. Between this and 5%
     # the check is a warning.
     dq_min_booked_ratio: float = Field(default=0.01, ge=0, le=1)
+    # Seasonality-aware annualisation (Expert, default off). Production is annualised with
+    # 12 / months-in-window; a window that is not a whole number of years counts some calendar
+    # months more than others (a 15-month MR window holds three of them twice). When true, months
+    # are weighted by a month-of-year index (mean 1), estimated at run time on the booked volume
+    # of the whole loaded portfolio over its complete calendar years — or pinned below. Changes
+    # production figures only (never risk or cutoffs); a 12-month window is unaffected.
+    annualization_seasonal_adjust: bool = False
+    annualization_seasonal_index: dict[int, float] | None = None
     fixed_cutoffs: dict[str, Any] | None = None
     baseline_mode: bool = False
     base_scenario_only: bool = False
@@ -718,6 +726,23 @@ class PreprocessingSettings(BaseModel):
                 "baseline_mode shows the current portfolio; fixed_cutoffs applies explicit cuts."
             )
         return self
+
+    @field_validator("annualization_seasonal_index")
+    @classmethod
+    def _validate_seasonal_index(cls, value: dict[int, float] | None) -> dict[int, float] | None:
+        if value is None:
+            return None
+        if sorted(value) != list(range(1, 13)):
+            raise ValueError("annualization_seasonal_index needs exactly the months 1..12")
+        if not all(pd.notna(v) and v > 0 for v in value.values()):
+            raise ValueError("annualization_seasonal_index weights must be positive")
+        if abs(sum(value.values()) - 12.0) > 1e-3:
+            raise ValueError("annualization_seasonal_index must have mean 1 (sum 12)")
+        return value
+
+    def seasonal_index_in_use(self) -> dict[int, float] | None:
+        """The month-of-year index annualisation must apply, or ``None`` (cohort count)."""
+        return self.annualization_seasonal_index if self.annualization_seasonal_adjust else None
 
     def get_date(self, field: str) -> pd.Timestamp:
         val = getattr(self, field)

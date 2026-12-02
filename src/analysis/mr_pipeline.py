@@ -2818,7 +2818,9 @@ def process_mr_period(
                     if settings.date_ini_book_obs_mr and settings.date_fin_book_obs_mr:
                         _di = pd.to_datetime(settings.date_ini_book_obs_mr)
                         _dfin = pd.to_datetime(settings.date_fin_book_obs_mr)
-                        n_months_mr = (_dfin.year - _di.year) * 12 + (_dfin.month - _di.month) + 1
+                        from src.core.utils import effective_months
+
+                        n_months_mr = effective_months(_di, _dfin, settings.seasonal_index_in_use())
                     audit_mr_df = generate_audit_table(
                         data=data_mr_period,
                         optimal_solution_df=(

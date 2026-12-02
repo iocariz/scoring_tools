@@ -24,7 +24,7 @@ from src.analysis.bootstrap import calculate_bootstrap_intervals
 from src.analysis.mr_pipeline import process_mr_period
 from src.core.config import OutputPaths, PreprocessingSettings
 from src.core.constants import Columns, RejectReason, StatusName
-from src.core.utils import calculate_annual_coef
+from src.core.utils import calculate_annual_coef, effective_months
 from src.data.preprocess_improved import filter_by_date
 from src.optimize.cutoff_summary import (
     consolidate_cutoff_summaries,
@@ -187,9 +187,7 @@ def run_scenario_analysis(
     # Calculate main annual coef for production scaling
     date_ini_main = settings.get_date("date_ini_book_obs")
     date_fin_main = settings.get_date("date_fin_book_obs")
-    n_months_main_calc = (
-        (date_fin_main.year - date_ini_main.year) * 12 + (date_fin_main.month - date_ini_main.month) + 1
-    )
+    n_months_main_calc = effective_months(date_ini_main, date_fin_main, settings.seasonal_index_in_use())
     annual_coef_main = 12 / n_months_main_calc if n_months_main_calc > 0 else 1.0
 
     # Score-rejected loans of the main period: lets the bootstraps resample the
@@ -362,7 +360,7 @@ def run_scenario_analysis(
     if settings.date_ini_book_obs_mr is not None and settings.date_fin_book_obs_mr is not None:
         date_ini_mr = settings.get_date("date_ini_book_obs_mr")
         date_fin_mr = settings.get_date("date_fin_book_obs_mr")
-        n_months_mr = (date_fin_mr.year - date_ini_mr.year) * 12 + (date_fin_mr.month - date_ini_mr.month) + 1
+        n_months_mr = effective_months(date_ini_mr, date_fin_mr, settings.seasonal_index_in_use())
     else:
         n_months_mr = None
 
@@ -658,7 +656,9 @@ def compute_mr_annual_coef(settings: PreprocessingSettings) -> float:
         return 1.0
     date_ini_mr = settings.get_date("date_ini_book_obs_mr")
     date_fin_mr = settings.get_date("date_fin_book_obs_mr")
-    annual_coef_mr = calculate_annual_coef(date_ini_book_obs=date_ini_mr, date_fin_book_obs=date_fin_mr)
+    annual_coef_mr = calculate_annual_coef(
+        date_ini_book_obs=date_ini_mr, date_fin_book_obs=date_fin_mr, seasonal_index=settings.seasonal_index_in_use()
+    )
     logger.debug(f"MR annual_coef={annual_coef_mr:.2f} ({date_ini_mr.date()} to {date_fin_mr.date()})")
     return annual_coef_mr
 

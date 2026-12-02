@@ -236,8 +236,52 @@ def optimize_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def calculate_annual_coef(date_ini_book_obs: pd.Timestamp, date_fin_book_obs: pd.Timestamp) -> float:
+MONTHS_PER_YEAR = 12
+
+
+def seasonal_index(dates: pd.Series, amounts: pd.Series) -> dict[int, float] | None:
+    """Month-of-year volume index (mean 1, sums to 12), or ``None`` if it cannot be estimated.
+
+    Each COMPLETE calendar year (twelve months with volume) gives one index, month / year mean;
+    the years are averaged, so growth between years is not read as seasonality. Same estimator
+    as the Apple study's ``seasonal_index``.
+    """
+    frame = pd.DataFrame({"date": pd.to_datetime(dates), "amount": pd.to_numeric(amounts, errors="coerce")}).dropna()
+    per_year = []
+    for _year, group in frame.groupby(frame["date"].dt.year):
+        monthly = group.groupby(group["date"].dt.month)["amount"].sum()
+        if len(monthly) == MONTHS_PER_YEAR and (monthly > 0).all():
+            per_year.append(monthly / monthly.mean())
+    if not per_year:
+        return None
+    index = pd.concat(per_year, axis=1).mean(axis=1)
+    return {int(month): float(value) for month, value in index.items()}
+
+
+def effective_months(
+    date_ini_book_obs: pd.Timestamp, date_fin_book_obs: pd.Timestamp, seasonal_index: dict[int, float] | None = None
+) -> float:
+    """Months a window is worth for annualisation: the cohort count, or with a seasonal index
+    the sum of the index over its monthly cohorts (endpoints inclusive).
+
+    A whole year sums to 12 whatever the profile; a window that holds some calendar months more
+    often than others is worth what those months weigh.
+    """
+    cohorts = pd.period_range(date_ini_book_obs, date_fin_book_obs, freq="M")
+    if seasonal_index is None:
+        return float(len(cohorts))
+    return float(sum(seasonal_index[period.month] for period in cohorts))
+
+
+def calculate_annual_coef(
+    date_ini_book_obs: pd.Timestamp,
+    date_fin_book_obs: pd.Timestamp,
+    seasonal_index: dict[int, float] | None = None,
+) -> float:
     """Annualization coefficient for observation-window production: ``12 / n_month``.
+
+    With *seasonal_index* (``annualization_seasonal_adjust``), ``n_month`` is the window's
+    :func:`effective_months` instead of its cohort count.
 
     ``n_month`` is the number of monthly booking COHORTS in the window, counted from the
     calendar-month labels of the endpoints, inclusive: ``(Δyears·12 + Δmonths) + 1``. Production
@@ -264,8 +308,4 @@ def calculate_annual_coef(date_ini_book_obs: pd.Timestamp, date_fin_book_obs: pd
             "cohorts, so a non-aligned window mis-annualizes production — align both dates to a month "
             "start (day 1)."
         )
-    n_month = (
-        (date_fin_book_obs.year - date_ini_book_obs.year) * 12 + (date_fin_book_obs.month - date_ini_book_obs.month) + 1
-    )
-    annual_coef = 12 / n_month
-    return annual_coef
+    return MONTHS_PER_YEAR / effective_months(date_ini_book_obs, date_fin_book_obs, seasonal_index)

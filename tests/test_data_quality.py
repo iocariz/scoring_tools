@@ -649,7 +649,8 @@ class TestConfigurableMinimumBookedRatio:
 
         assert PreprocessingSettings.model_fields["dq_min_booked_ratio"].default == 0.01
         for bad in (-0.1, 1.5):
-            with pytest.raises(ValidationError):
+            # match: without it the error for the other, missing required fields would pass the test
+            with pytest.raises(ValidationError, match="dq_min_booked_ratio"):
                 PreprocessingSettings.model_validate({"dq_min_booked_ratio": bad})
         assert "min_ratio_fail=settings.dq_min_booked_ratio" in inspect.getsource(data_quality.run_data_quality_checks)
         assert "dq_min_booked_ratio" in _RESIM_ALLOWED_CHANGES  # resimulation runs no DQ
