@@ -95,6 +95,7 @@ def test_compare_values_every_decision_on_the_same_surface(runs: Path):
     assert r["groups"]["both"].cells == 1 and r["groups"]["only_b2"].cells == 1 and r["groups"]["only_hri"].cells == 0
     assert r["equal"].production == pytest.approx(98.0)  # HRI-optimal at the b2 decision's own HRI (0.875%)
     assert r["equal"].hri_pct <= r["b2"].hri_pct + 1e-9
+    assert r["groups_equal"]["both"].cells == 2 and r["groups_equal"]["only_b2"].cells == 0  # same cells here
     assert r["b2"].mr_hri_pct == pytest.approx(r["b2"].hri_pct)  # the synthetic MR cohort is the same data
     assert -1 <= r["rank_correlation"] <= 1
 
@@ -111,6 +112,7 @@ def test_deck_builds_and_quotes_the_headline(runs: Path, tmp_path: Path):
     text = "\n".join(
         sh.text_frame.text for slide in Presentation(str(out)).slides for sh in slide.shapes if sh.has_text_frame
     )
-    assert len(Presentation(str(out)).slides) == 8
+    assert len(Presentation(str(out)).slides) == 9
+    assert "(A con B)" in text and "a igual exigencia (A con C)" in text
     assert "HRI equivalente al b2 de hoy" in text and "población de prueba" in text
     assert "0,88 %" in text  # the b2 decision's HRI: 100 * 7 / 800
