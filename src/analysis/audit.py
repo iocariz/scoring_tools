@@ -125,7 +125,7 @@ def generate_audit_table(
     financing_rate: float = 1.0,
     inv_var1: bool = False,
     audit_columns: list[str] | None = None,
-    n_months: int | None = None,
+    n_months: float | None = None,
     mask: np.ndarray | None = None,
     grid: object | None = None,
     per_bin_tasa_fin: pd.DataFrame | None = None,
@@ -290,7 +290,7 @@ def generate_audit_table(
                 f"cell-specific tasa_fin (rest fell back to scalar {financing_rate:.2%})."
             )
 
-    logger.info(f"Annualization: {n_months} months -> coefficient {annual_coef:.4f}")
+    logger.info(f"Annualization: {n_months:g} months -> coefficient {annual_coef:.4f}")
     logger.info(f"Financing rate applied to swap-in (scalar fallback): {financing_rate:.2%}")
 
     return audit_df
@@ -600,8 +600,8 @@ def save_audit_tables(
     output_dir: str = "data",
     inv_var1: bool = False,
     financing_rate: float = 1.0,
-    n_months_main: int | None = None,
-    n_months_mr: int | None = None,
+    n_months_main: float | None = None,
+    n_months_mr: float | None = None,
     mask: np.ndarray | None = None,
     grid: object | None = None,
     audit_main: pd.DataFrame | None = None,

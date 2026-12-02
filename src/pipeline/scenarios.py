@@ -188,7 +188,7 @@ def run_scenario_analysis(
     date_ini_main = settings.get_date("date_ini_book_obs")
     date_fin_main = settings.get_date("date_fin_book_obs")
     n_months_main_calc = effective_months(date_ini_main, date_fin_main, settings.seasonal_index_in_use())
-    annual_coef_main = 12 / n_months_main_calc if n_months_main_calc > 0 else 1.0
+    annual_coef_main = calculate_annual_coef(date_ini_main, date_fin_main, settings.seasonal_index_in_use())
 
     # Score-rejected loans of the main period: lets the bootstraps resample the
     # reject-inferred component so the risk CI matches the blended headline
@@ -600,7 +600,7 @@ def run_scenario_analysis(
     elapsed = time.perf_counter() - t0
     logger.info(
         f"[{segment}] Scenario {scenario_name} done | risk={current_risk} | "
-        f"main={n_months_main}mo MR={n_months_mr}mo | {elapsed:.1f}s"
+        f"main={n_months_main:g}mo MR={n_months_mr if n_months_mr is None else format(n_months_mr, 'g')}mo | {elapsed:.1f}s"
     )
 
     return cutoff_summary

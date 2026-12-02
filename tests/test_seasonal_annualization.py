@@ -167,3 +167,25 @@ class TestPipelineWiring:
         settings = _settings(annualization_seasonal_adjust=True)
 
         assert _with_seasonal_index(settings, data, "seg").seasonal_index_in_use() is None
+
+
+class TestResimulation:
+    def test_index_is_restored_after_the_config_check(self):
+        """The fingerprint is taken before the index exists. Restoring the saved index first made the
+        resimulation of a seasonally adjusted run refuse itself (seen on the 2026-12 extract)."""
+        import inspect
+
+        from src.pipeline import segment_runner
+
+        source = inspect.getsource(segment_runner.run_resimulation)
+        assert source.index("_config_fingerprint(current)") < source.index('meta.get("seasonal_index")')
+
+    def test_runtime_index_does_not_change_the_fingerprint_inputs(self):
+        """A run and its resimulation load the same file: neither carries the estimated index."""
+        from src.pipeline.segment_runner import _config_fingerprint, _config_snapshot
+
+        on = _settings(annualization_seasonal_adjust=True)
+        with_index = on.model_copy(update={"annualization_seasonal_index": FLAT})
+
+        assert _config_fingerprint(_config_snapshot(on)) != _config_fingerprint(_config_snapshot(with_index))
+        assert _config_snapshot(on)["annualization_seasonal_index"] is None

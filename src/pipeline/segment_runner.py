@@ -385,13 +385,6 @@ def run_resimulation(
         stress_factor = NEUTRAL_STRESS_FACTOR
     tasa_fin = meta["tasa_fin"]
     annual_coef = meta.get("annual_coef", annual_coef)
-    if settings.annualization_seasonal_adjust and settings.annualization_seasonal_index is None:
-        # The index was estimated on the full run's data; a resimulation must reuse it.
-        saved_index = meta.get("seasonal_index")
-        if saved_index:
-            settings = settings.model_copy(
-                update={"annualization_seasonal_index": {int(month): float(v) for month, v in saved_index.items()}}
-            )
 
     # Staleness check (audit 2026-10-31 F5): the saved frontier, cell summaries and populations were
     # built under the full-run config, so any change beyond the risk targets is refused.
@@ -420,6 +413,15 @@ def run_resimulation(
             f"[{segment}] This run predates the full config fingerprint: only variables, multiplier, data_path and "
             "bin edges could be verified. Re-run the full pipeline to enable the complete check."
         )
+
+    if settings.annualization_seasonal_adjust and settings.annualization_seasonal_index is None:
+        # The index was estimated on the full run's data; a resimulation must reuse it. Restored AFTER the
+        # staleness check: the fingerprint is taken before the index exists, in both runs.
+        saved_index = meta.get("seasonal_index")
+        if saved_index:
+            settings = settings.model_copy(
+                update={"annualization_seasonal_index": {int(month): float(v) for month, v in saved_index.items()}}
+            )
 
     # 4. Load data artifacts
     logger.info(f"[{segment}] Resimulation: loading artifacts...")
