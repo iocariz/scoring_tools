@@ -53,6 +53,33 @@ class OptimizationResult:
         yield self.floor_fixed_cells
 
 
+def _booked_shrinkage_strength(settings: PreprocessingSettings) -> float:
+    """The shrinkage strength this run applies to the booked b2 surface (0 = none).
+
+    It only touches the b2 pair, so on an HRI-optimised run it would move the displayed b2 of
+    the accepted set without touching the surface the optimiser reads: skipped there. The MR
+    period is always evaluated on raw outcomes — an honest out-of-time read of a frozen policy,
+    but a different basis from the main period when the MR mask is re-optimised.
+    """
+    strength = settings.booked_risk_shrinkage_strength
+    if strength <= 0:
+        return 0.0
+    segment = settings.segment_filter
+    if settings.risk_indicator != "b2_ever_h6":
+        logger.warning(
+            f"[{segment}] booked_risk_shrinkage_strength is ignored: it applies to b2 only and this run "
+            f"optimises {settings.risk_indicator}."
+        )
+        return 0.0
+    if settings.mr_reoptimize_cutoffs and not settings.fixed_cutoffs:
+        logger.warning(
+            f"[{segment}] booked_risk_shrinkage_strength shrinks the main period only: the MR re-optimisation "
+            "(mr_reoptimize_cutoffs=true) still selects on raw booked risk, so main and MR cutoffs are on "
+            "different bases."
+        )
+    return strength
+
+
 def run_optimization_phase(
     data_booked: pd.DataFrame,
     data_demand: pd.DataFrame,
@@ -130,6 +157,7 @@ def run_optimization_phase(
         inv_vars=settings.inv_vars,
         per_bin_stress=per_bin_stress,
         per_bin_tasa_fin=per_bin_tasa_fin,
+        booked_risk_shrinkage_strength=_booked_shrinkage_strength(settings),
     )
 
     # Build values_per_var dict for all variables

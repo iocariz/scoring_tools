@@ -435,6 +435,13 @@ class PreprocessingSettings(BaseModel):
     # of the whole loaded portfolio over its complete calendar years — or pinned below. Changes
     # production figures only (never risk or cutoffs); a 12-month window is unaffected.
     annualization_seasonal_adjust: bool = False
+    # Thin-cell shrinkage of booked risk (Expert, default 0 = off; changes cutoffs). The optimiser
+    # reads each booked cell's observed b2 as it is, so on a thin segment a cell without defaults
+    # is mostly a cell with few loans. With k > 0 each cell's rate is w*observed + (1-w)*prior,
+    # w = n/(n+k): n = booked loans with a realised outcome, prior = the risk model's rate for the
+    # cell rescaled to the segment's observed defaults. The segment's total defaults and every
+    # exposure are preserved (the "Actual" risk does not move). b2 pair only.
+    booked_risk_shrinkage_strength: float = Field(default=0.0, ge=0)
     annualization_seasonal_index: dict[int, float] | None = None
     fixed_cutoffs: dict[str, Any] | None = None
     baseline_mode: bool = False
