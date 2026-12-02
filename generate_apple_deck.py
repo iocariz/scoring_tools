@@ -951,11 +951,7 @@ def slide_closing(prs, meta: dict, facts: dict) -> None:
         y + Inches(0.5),
         Inches(5.9),
         [
-            (
-                "Extraction.",
-                f"Refresh Online through {facts['stores_last_month']}, EFX score in stores and their performance "
-                "history to anchor the risk level.",
-            ),
+            ("Extraction.", extraction_step(facts["stores_last_month"], meta)),
             ("Business decision.", "Global risk target, and whether the cutoff is single or by segment."),
             (
                 "Validation.",
@@ -1255,6 +1251,16 @@ def deck_facts(curve, p2, stores_actuals, grids, index, meta) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+def extraction_step(stores_last_month: str, meta: dict) -> str:
+    """The 'Extraction' next step. Asking to refresh Online only makes sense while its demand
+    stops short of the scored store months (it did until the extract of 2026-12-02)."""
+    rest = "EFX score in stores and their performance history to anchor the risk level."
+    online_to, stores_to = meta.get("online_volumen_hasta"), meta.get("tienda_hasta")
+    if online_to and stores_to and str(online_to) >= str(stores_to):
+        return f"Keep both channels refreshed past {stores_last_month}: {rest}"
+    return f"Refresh Online through {stores_last_month}, {rest}"
+
+
 def seasonal_years_label(meta: dict) -> str:
     """The years each channel's seasonal index averages; one list when both channels agree."""
     if not meta["estacionalidad_anios"]:

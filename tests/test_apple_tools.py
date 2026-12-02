@@ -245,3 +245,26 @@ class TestCentralSensitivityRow:
 
         with pytest.raises(ValueError, match="central case"):
             _central_sensitivity_row(self._table([(1.0, 1.0), (1.15, 1.0)]), 1.2)
+
+
+class TestExtractionNextStep:
+    """The deck asked to 'Refresh Online through Oct 2026' after the extract that already did."""
+
+    def test_asks_for_online_while_it_lags_the_scored_store_months(self):
+        from generate_apple_deck import extraction_step
+
+        text = extraction_step("Oct 2026", {"online_volumen_hasta": "2026-10-01", "tienda_hasta": "2026-11-01"})
+
+        assert text.startswith("Refresh Online through Oct 2026")
+
+    def test_does_not_ask_for_what_the_extract_already_has(self):
+        from generate_apple_deck import extraction_step
+
+        text = extraction_step("Oct 2026", {"online_volumen_hasta": "2026-11-01", "tienda_hasta": "2026-11-01"})
+
+        assert "Refresh Online" not in text and "Oct 2026" in text
+
+    def test_missing_dates_keep_the_original_wording(self):
+        from generate_apple_deck import extraction_step
+
+        assert extraction_step("Oct 2026", {}).startswith("Refresh Online through Oct 2026")
