@@ -260,8 +260,10 @@ def _table(
     row_h: float = 0.36,
     font_pt: float = 11.5,
     header_h: float | None = None,
+    text_columns: bool = False,
 ) -> None:
-    """``header_h`` lets a two-line header row be taller than the data rows."""
+    """``header_h`` lets a two-line header row be taller than the data rows; ``text_columns``
+    left-aligns every column (a table of sentences, not of figures)."""
     n_rows, n_cols = len(rows), len(rows[0])
     shape = slide.shapes.add_table(n_rows, n_cols, x, y, w, Inches(row_h * (n_rows - 1) + (header_h or row_h)))
     table = shape.table
@@ -275,7 +277,7 @@ def _table(
             cell = table.cell(r, c)
             cell.text = str(value)
             for para in cell.text_frame.paragraphs:
-                para.alignment = PP_ALIGN.LEFT if c == 0 else PP_ALIGN.RIGHT
+                para.alignment = PP_ALIGN.LEFT if c == 0 or text_columns else PP_ALIGN.RIGHT
                 for run in para.runs:
                     run.font.size, run.font.name = Pt(font_pt), FONT
                     run.font.bold = r == 0
@@ -816,7 +818,6 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
     _table(slide, MARGIN, y, w, table, col_w=[2.3] + [1.0] * 9, row_h=0.3, font_pt=10.5, header_h=0.42)
     y3 = y + Inches(0.42 + 0.3 * (len(table) - 1)) + Inches(0.15)
     stores_today = span(meta["online_desde"], meta["online_hasta"])
-    stores_scored = span(meta["tienda_desde"], meta["tienda_hasta"])
     measured_risk = sel.loc[TODAY_MEASURED, "online_riesgo_pct"] if TODAY_MEASURED in sel.index else float("nan")
     # Online's two 'today' rows differ in risk although window and policy are the same:
     # contracts booked without an Equifax call have no bin, so they enter the measured
@@ -827,31 +828,66 @@ def slide_scenarios_by_channel(prs, picks: pd.DataFrame, meta: dict, period: str
     if unscored_n and pd.notna(same_risk):
         unscored_note = (
             f"\nOnline's '{TODAY_SAME_BASE}' risk ({pct_or_dash(same_risk, 2)}) is slightly below its measured "
-            f"{pct_or_dash(measured_risk, 2)} times that factor. The reason is {unscored_n} contracts booked without "
+            f"{pct_or_dash(measured_risk, 2)} times the drift factor. The reason is {unscored_n} contracts booked without "
             f"an Equifax call ({ac.num(meta['online_contratados_sin_efx_produccion_pct'], 2, '%')} of production, "
             f"{ac.num(meta['online_contratados_sin_efx_riesgo_pct'], 1, '%')} realized risk): they count in the measured "
             "figure but have no score, so no row valued by score includes them and no grid could accept them."
         )
     else:
         unscored_note = ""
+    # The three reference rows differ in period, demand and decision rule, and readers mixed
+    # them up (the baseline is NOT the grid). Said in a table, where it can be read across.
+    _text(slide, MARGIN, y3, w, Inches(0.3), "How to read the first three rows", size=12.5, bold=True)
+    reading = reference_rows_table(meta)
+    reading_row_h = 0.4
+    _table(
+        slide,
+        MARGIN,
+        y3 + Inches(0.32),
+        w,
+        reading,
+        col_w=[2.3, 5.0, 4.0],
+        row_h=reading_row_h,
+        font_pt=10,
+        text_columns=True,
+    )
+    y4 = y3 + Inches(0.32 + reading_row_h * len(reading)) + Inches(0.12)
     _text(
         slide,
         MARGIN,
-        y3,
+        y4,
         w,
-        H - y3 - Inches(0.2),
-        f"'{TODAY_MEASURED}' is what the current policy produced over {stores_today}. '{TODAY_SAME_BASE}' is the same "
-        "policy at today's demand: the row every scenario is compared with.\n"
-        f"Stores: '{TODAY_MEASURED}' uses the internal score; every other row is {stores_scored}, the only period "
-        "with an EFX score.\n"
-        f"Online: its rates always come from {stores_today}. Outside '{TODAY_MEASURED}' its volume is the current "
-        f"run-rate and its risk is multiplied by {ac.num(float(meta.get('online_factor_riesgo', 1.0) or 1.0), 2)} "
-        "(drift at equal score); the grid rows add the reject-inference margin on its own book."
+        H - y4 - Inches(0.15),
+        f"The difference between '{TODAY_SAME_BASE}' and the grid row is the effect of the grid alone. Online's rates "
+        f"always come from {stores_today}; the grid rows add the reject-inference margin on its own book."
         f"{unscored_note}",
         size=10,
         color=MUTED,
         spacing=1.2,
     )
+
+
+def reference_rows_table(meta: dict) -> list[list[str]]:
+    """Period, demand and decision rule behind the three reference rows of the scenario tables."""
+    window = span(meta["online_desde"], meta["online_hasta"])
+    scored = span(meta["tienda_desde"], meta["tienda_hasta"])
+    drift = float(meta.get("online_factor_riesgo", 1.0) or 1.0)
+    volume_from, volume_to = meta.get("online_volumen_desde"), meta.get("online_volumen_hasta")
+    online_now = "Online at its window rates"
+    if volume_from and volume_to and volume_to != volume_from:
+        online_now += f", its current volume ({span(volume_from, volume_to)})"
+    if abs(drift - 1) > 1e-9:
+        online_now += f" and its risk ×{ac.num(drift, 2)}"
+    return [
+        ["Row", "Period and demand", "Decision applied"],
+        [TODAY_MEASURED, f"Online and stores, {window}", "The actual one then: what happened"],
+        [
+            TODAY_SAME_BASE,
+            f"Stores {scored}; {online_now}",
+            "Today's actual one: the internal score in stores, the engine's decisions in Online",
+        ],
+        ["Online grid in both", f"Same as {TODAY_SAME_BASE}", "The Equifax grid in both channels"],
+    ]
 
 
 def slide_grids(prs, grids: pd.DataFrame, period: str = "") -> None:

@@ -284,3 +284,38 @@ class TestRiskVerdictOnTheChart:
 
         assert risk_verdict(4.0, 3.0) == "less risk"
         assert risk_verdict(3.0, 4.0) == "more risk"
+
+
+class TestReferenceRowsTable:
+    """Business took 'Baseline' for 'the same period with the current grid'. It is the current
+    POLICY on the scenarios' demand; the grid row is the one after it."""
+
+    META = {
+        "online_desde": "2025-03-01",
+        "online_hasta": "2026-03-01",
+        "tienda_desde": "2026-08-01",
+        "tienda_hasta": "2026-11-01",
+        "online_factor_riesgo": 1.15,
+        "online_volumen_desde": "2026-03-01",
+        "online_volumen_hasta": "2026-11-01",
+    }
+
+    def test_three_rows_say_period_and_decision(self):
+        from generate_apple_deck import reference_rows_table
+
+        header, measured, baseline, grid = reference_rows_table(self.META)
+
+        assert header == ["Row", "Period and demand", "Decision applied"]
+        assert measured[0] == "Measured" and "what happened" in measured[2]
+        assert baseline[0] == "Baseline" and "internal score in stores" in baseline[2]
+        assert "×1.15" in baseline[1] and "current volume" in baseline[1]
+        assert grid[1] == "Same as Baseline" and "Equifax grid" in grid[2]
+
+    def test_without_drift_or_current_volume_it_does_not_claim_them(self):
+        from generate_apple_deck import reference_rows_table
+
+        meta = {**self.META, "online_factor_riesgo": 1.0, "online_volumen_hasta": "2026-03-01"}
+
+        baseline = reference_rows_table(meta)[2]
+
+        assert "×" not in baseline[1] and "current volume" not in baseline[1]
