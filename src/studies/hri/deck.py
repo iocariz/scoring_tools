@@ -1,0 +1,604 @@
+"""Deck (en castellano) de la comparación de decisiones con b2_ever_h6 y con HRI.
+
+Lee tres ejecuciones del pipeline sobre la misma población (:mod:`src.studies.hri.comparison`)
+y monta un ``.pptx`` para la dirección de riesgos. Mismas reglas de gráfico que los decks del
+estudio Apple: un eje por panel, etiquetas directas, rejilla recesiva.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.colors import ListedColormap
+from matplotlib.patches import Patch
+from pptx import Presentation
+from pptx.util import Inches
+
+from src.studies.apple.deck_charts import CURRENT, GRID, INK, MUTED, PROPOSED, _style, save_chart
+from src.studies.apple.followup_deck import (
+    C_ACCENT,
+    C_MUTED,
+    C_RISK,
+    C_TILE,
+    MARGIN,
+    MESES,
+    H,
+    W,
+    _bullets,
+    _header,
+    _picture,
+    _table,
+    _text,
+    es,
+    meur,
+)
+from src.studies.hri.comparison import compare
+
+ONLY_HRI = "#E67E22"  # celdas que solo acepta el HRI
+NEITHER = "#EEF0F2"
+UNOBSERVED = "#FFFFFF"
+
+
+def delta_pct(new: float, old: float) -> str:
+    return f"{100 * (new / old - 1):+.1f}".replace(".", ",") + " %"
+
+
+# --------------------------------------------------------------------------- #
+# gráficos
+# --------------------------------------------------------------------------- #
+def chart_production(r: dict) -> plt.Figure:
+    """Producción propuesta de cada decisión; la línea es la producción actual."""
+    b2, hri, equal = r["b2"], r["hri"], r["equal"]
+    bars = [
+        (f"b2 ≤ {es(r['target_b2'], 2)} %\n(decisión de hoy)", b2.production, CURRENT),
+        (f"HRI ≤ {es(r['target_hri'], 2)} %\n(zona de confort)", hri.production, PROPOSED),
+    ]
+    if equal:
+        bars.append((f"HRI ≤ {es(equal['hri_pct'], 2)} %\n(misma exigencia que hoy)", equal["production"], "#85C1E9"))
+    fig, ax = plt.subplots(figsize=(7.4, 4.2))
+    top = max(v for _, v, _ in bars) / 1e6
+    for i, (_label, value, color) in enumerate(bars):
+        ax.bar(i, value / 1e6, 0.58, color=color)
+        note = "" if i == 0 else f"  ({delta_pct(value, b2.production)})"
+        ax.text(
+            i,
+            value / 1e6 + 0.012 * top,
+            f"{es(value / 1e6)} M€{note}",
+            ha="center",
+            fontsize=10.5,
+            color=INK,
+            fontweight="bold",
+        )
+    ax.set_xticks(range(len(bars)))
+    ax.set_xticklabels([b[0] for b in bars], fontsize=9.5)
+    ax.set_ylim(0, top * 1.16)
+    _style(ax, ylabel="producción propuesta (M€)")
+    ax.set_title(
+        "Producción propuesta según el indicador y su objetivo", fontsize=12.5, fontweight="bold", loc="left", pad=12
+    )
+    return fig
+
+
+def chart_bridge(r: dict) -> plt.Figure:
+    """Del b2 al HRI en dos pasos: ordenar distinto y exigir más."""
+    b2, hri, equal = r["b2"].production / 1e6, r["hri"].production / 1e6, r["equal"]["production"] / 1e6
+    fig, ax = plt.subplots(figsize=(7.4, 4.2))
+    steps = [
+        ("decisión de hoy\n(b2)", 0.0, b2, CURRENT),
+        ("ordenar por HRI,\nmisma exigencia", b2, equal - b2, PROPOSED),
+        ("objetivo de HRI\nmás exigente", equal, hri - equal, "#C0392B"),
+        ("decisión con HRI\n(zona de confort)", 0.0, hri, PROPOSED),
+    ]
+    low, high = min(b2, hri) * 0.9, max(b2, equal, hri) * 1.03
+    for i, (_label, base, height, color) in enumerate(steps):
+        ax.bar(i, height, 0.58, bottom=base, color=color)
+        top = base + max(height, 0)
+        text = f"{es(base + height)} M€" if i in (0, 3) else f"{height:+.1f} M€".replace(".", ",")
+        ax.text(i, top + 0.012 * (high - low), text, ha="center", fontsize=10.5, color=INK, fontweight="bold")
+    ax.set_xticks(range(len(steps)))
+    ax.set_xticklabels([s[0] for s in steps], fontsize=9.5)
+    ax.set_ylim(low, high)
+    _style(ax, ylabel="producción propuesta (M€, eje cortado)")
+    ax.set_title("De dónde sale la diferencia", fontsize=12.5, fontweight="bold", loc="left", pad=12)
+    return fig
+
+
+def chart_cells(r: dict) -> plt.Figure:
+    """Mapa de celdas: qué acepta cada indicador, por tramo de ingresos."""
+    surface, (row_var, col_var, *rest) = r["surface"], r["variables"]
+    panels = sorted(surface[rest[0]].unique()) if rest else [None]
+    rows, cols = sorted(surface[row_var].unique()), sorted(surface[col_var].unique())
+    fig, axes = plt.subplots(1, len(panels), figsize=(5.6 * len(panels), 5.6), squeeze=False)
+    cmap = ListedColormap([UNOBSERVED, NEITHER, CURRENT, ONLY_HRI, PROPOSED])
+    for ax, panel in zip(axes[0], panels, strict=True):
+        part = surface if panel is None else surface[surface[rest[0]] == panel]
+        grid = np.zeros((len(rows), len(cols)))
+        for cell in part.itertuples():
+            code = 4 if cell.in_b2 and cell.in_hri else 2 if cell.in_b2 else 3 if cell.in_hri else 1
+            grid[rows.index(getattr(cell, row_var)), cols.index(getattr(cell, col_var))] = code
+        ax.imshow(grid, cmap=cmap, vmin=0, vmax=4, aspect="auto", origin="lower")
+        ax.set_xticks(range(len(cols)))
+        ax.set_xticklabels([f"{int(c)}" for c in cols], fontsize=10)
+        ax.set_yticks(range(len(rows)))
+        ax.set_yticklabels([f"{int(v)}" for v in rows], fontsize=10)
+        ax.set_xticks(np.arange(-0.5, len(cols)), minor=True)
+        ax.set_yticks(np.arange(-0.5, len(rows)), minor=True)
+        ax.grid(which="minor", color="white", linewidth=1.2)
+        ax.tick_params(which="both", length=0)
+        for side in ax.spines.values():
+            side.set_color(GRID)
+        ax.set_xlabel("tramo de score interno", fontsize=11.5)
+        ax.set_ylabel("tramo de score Equifax", fontsize=11.5)
+        if panel is not None:
+            ax.set_title(f"tramo de ingresos {int(panel)}", fontsize=12.5, color=MUTED, loc="left")
+    fig.legend(
+        handles=[
+            Patch(color=PROPOSED, label="la aceptan los dos"),
+            Patch(color=CURRENT, label="solo con b2"),
+            Patch(color=ONLY_HRI, label="solo con HRI"),
+            Patch(color=NEITHER, label="rechazada por los dos"),
+        ],
+        loc="upper center",
+        ncol=4,
+        frameon=False,
+        fontsize=12,
+        bbox_to_anchor=(0.5, 1.02),
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    return fig
+
+
+# --------------------------------------------------------------------------- #
+# diapositivas
+# --------------------------------------------------------------------------- #
+def _blank(prs):
+    return prs.slides.add_slide(prs.slide_layouts[6])
+
+
+def _tile(slide, x, y, w, label: str, value: str, note: str, color=C_ACCENT) -> None:
+    box = slide.shapes.add_shape(1, x, y, w, Inches(1.55))
+    box.fill.solid()
+    box.fill.fore_color.rgb = C_TILE
+    box.line.fill.background()
+    box.shadow.inherit = False
+    _text(slide, x + Inches(0.2), y + Inches(0.12), w - Inches(0.4), Inches(0.3), label, size=11.5)
+    _text(
+        slide, x + Inches(0.2), y + Inches(0.42), w - Inches(0.4), Inches(0.6), value, size=28, bold=True, color=color
+    )
+    _text(slide, x + Inches(0.2), y + Inches(1.1), w - Inches(0.4), Inches(0.4), note, size=10.5, color=C_MUTED)
+
+
+def slide_title(prs, r: dict, today: str, population: str) -> None:
+    slide = _blank(prs)
+    _text(
+        slide,
+        MARGIN,
+        Inches(1.2),
+        W - 2 * MARGIN,
+        Inches(0.4),
+        "INDICADOR DE RIESGO · DEL B2 AL HRI",
+        13,
+        True,
+        C_ACCENT,
+    )
+    _text(
+        slide, MARGIN, Inches(1.65), W - 2 * MARGIN, Inches(1.0), "Cómo cambia la decisión de corte", size=38, bold=True
+    )
+    _text(
+        slide,
+        MARGIN,
+        Inches(2.75),
+        Inches(10.5),
+        Inches(1.4),
+        f"Con las zonas de confort tal como están (b2 {es(r['target_b2'], 2)} %, HRI {es(r['target_hri'], 2)} %), pasar al HRI "
+        f"recorta la producción propuesta un {es(abs(100 * (r['hri'].production / r['b2'].production - 1)))} %. Casi todo el efecto "
+        "viene de que el objetivo de HRI es más exigente, no de que el indicador ordene distinto.",
+        size=16,
+        color=C_MUTED,
+        spacing=1.25,
+    )
+    _text(
+        slide,
+        MARGIN,
+        Inches(6.5),
+        W - 2 * MARGIN,
+        Inches(0.3),
+        f"Riesgos  ·  {today}  ·  {population}",
+        11,
+        color=C_MUTED,
+    )
+
+
+def slide_summary(prs, r: dict, period: str) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "Lo que dice la simulación", "Resumen", period)
+    b2, hri, equal = r["b2"], r["hri"], r["equal"]
+    w = (W - 2 * MARGIN - Inches(0.6)) / 3
+    _tile(
+        slide,
+        MARGIN,
+        y,
+        w,
+        f"Decisión de hoy: b2 ≤ {es(r['target_b2'], 2)} %",
+        meur(b2.production),
+        f"producción propuesta; su HRI es {es(b2.hri_pct, 2)} %",
+        C_MUTED,
+    )
+    _tile(
+        slide,
+        MARGIN + w + Inches(0.3),
+        y,
+        w,
+        f"Con HRI ≤ {es(r['target_hri'], 2)} %",
+        meur(hri.production),
+        f"{delta_pct(hri.production, b2.production)} frente a hoy; su b2 es {es(hri.b2_pct, 2)} %",
+    )
+    _tile(
+        slide,
+        MARGIN + 2 * (w + Inches(0.3)),
+        y,
+        w,
+        "HRI equivalente al b2 de hoy",
+        f"{es(b2.hri_pct, 2)} %",
+        f"no {es(r['target_hri'], 2)} %: el objetivo de HRI pide más que el de b2",
+        C_RISK,
+    )
+    items = [
+        (
+            "Los dos objetivos no piden lo mismo.",
+            f"La decisión de hoy cumple el b2 de {es(r['target_b2'], 2)} % con un HRI de {es(b2.hri_pct, 2)} %, por encima de la zona "
+            f"de confort de {es(r['target_hri'], 2)} %. Para que el cambio de indicador fuera neutro, el objetivo de HRI tendría que "
+            f"ser {es(b2.hri_pct, 2)} %.",
+        ),
+        (
+            "El indicador en sí cambia poco.",
+            f"Los dos ordenan las celdas casi igual (correlación de rangos {es(r['rank_correlation'], 2)}). "
+            + (
+                f"A igual exigencia, optimizar con HRI da {meur(equal['production'])} ({delta_pct(equal['production'], b2.production)}), "
+                f"con un b2 de {es(equal['b2_pct'], 2)} %."
+                if equal
+                else ""
+            ),
+        ),
+        (
+            "Fuera de muestra no hay ventaja visible.",
+            f"Sobre la cohorte posterior, la decisión de hoy da un HRI de {es(b2.mr_hri_pct, 2)} % y la de HRI un {es(hri.mr_hri_pct, 2)} %. "
+            f"Ninguna cumple el {es(r['target_hri'], 2)} %.",
+        ),
+    ]
+    _bullets(slide, MARGIN, y + Inches(1.9), W - 2 * MARGIN, items, size=13)
+
+
+def slide_design(prs, r: dict, period: str, population: str) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "Qué se ha simulado", "Método", period)
+    equal = r["equal"]
+    rows = [
+        ["Decisión", "Indicador que optimiza", "Objetivo", "Qué responde"],
+        ["A", "b2_ever_h6", f"{es(r['target_b2'], 2)} %", "La decisión de hoy"],
+        ["B", "HRI", f"{es(r['target_hri'], 2)} %", "La decisión con las zonas de confort tal cual"],
+    ]
+    if equal:
+        rows.append(
+            ["C", "HRI", f"{es(equal['hri_pct'], 2)} %", "Solo el efecto de ordenar distinto, a igual exigencia que A"]
+        )
+    bottom = _table(
+        slide, MARGIN, y + Inches(0.1), W - 2 * MARGIN, rows, col_w=[1.2, 2.6, 1.4, 6.0], row_h=0.4, font_pt=12
+    )
+    _bullets(
+        slide,
+        MARGIN,
+        bottom + Inches(0.35),
+        W - 2 * MARGIN,
+        [
+            (
+                "Población.",
+                f"{population}, como un solo segmento y sin suelos entre tramos: {meur(r['actual_production'])} de producción "
+                f"actual, b2 de {es(r['actual_b2_pct'], 2)} % y HRI de {es(r['actual_hri_pct'], 2)} %.",
+            ),
+            (
+                "Misma base para las tres.",
+                "Mismos datos, mismos tramos de score y el mismo suavizado de las celdas con pocos contratos, aplicado a los dos "
+                "indicadores. Las tres decisiones se valoran sobre una única superficie de riesgo.",
+            ),
+            (
+                "Cada decisión se mide con los dos indicadores.",
+                "Así se ve qué b2 tiene la decisión tomada con HRI y qué HRI tiene la tomada con b2.",
+            ),
+            (
+                "Qué es el HRI aquí.",
+                "Numerador entre denominador armonizados a seis meses, sin multiplicador; el b2 lleva su multiplicador de 7. "
+                "Por eso los dos objetivos no están en la misma escala.",
+            ),
+        ],
+        size=12.5,
+    )
+
+
+def slide_results(prs, r: dict, img: Path, period: str) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "Con las zonas de confort, el HRI acepta menos", "Resultados", period)
+    half = Inches(6.6)
+    _picture(slide, img, MARGIN, y, half, H - y - Inches(0.5))
+    x2 = MARGIN + half + Inches(0.35)
+    w2 = W - x2 - MARGIN
+    b2, hri, equal = r["b2"], r["hri"], r["equal"]
+    rows = [
+        ["Decisión", "Producción", "b2", "HRI", "Celdas"],
+        [
+            f"A · b2 ≤ {es(r['target_b2'], 2)} %",
+            meur(b2.production),
+            es(b2.b2_pct, 2, " %"),
+            es(b2.hri_pct, 2, " %"),
+            str(b2.cells),
+        ],
+        [
+            f"B · HRI ≤ {es(r['target_hri'], 2)} %",
+            meur(hri.production),
+            es(hri.b2_pct, 2, " %"),
+            es(hri.hri_pct, 2, " %"),
+            str(hri.cells),
+        ],
+    ]
+    if equal:
+        rows.append(
+            [
+                f"C · HRI ≤ {es(equal['hri_pct'], 2)} %",
+                meur(equal["production"]),
+                es(equal["b2_pct"], 2, " %"),
+                es(equal["hri_pct"], 2, " %"),
+                "—",
+            ]
+        )
+    bottom = _table(slide, x2, y + Inches(0.1), w2, rows, col_w=[2.5, 1.5, 1.0, 1.0, 0.9], row_h=0.4, font_pt=11.5)
+    _bullets(
+        slide,
+        x2,
+        bottom + Inches(0.3),
+        w2,
+        [
+            (
+                "B frente a A.",
+                f"{delta_pct(hri.production, b2.production)} de producción. El b2 queda igual ({es(hri.b2_pct, 2)} %): lo que cambia es que el HRI baja de {es(b2.hri_pct, 2)} % a {es(hri.hri_pct, 2)} %.",
+            ),
+            ("Swap-in.", f"A recupera {meur(b2.swap_in)} de demanda hoy rechazada y B {meur(hri.swap_in)}."),
+            (
+                "Actual.",
+                f"La producción actual es {meur(r['actual_production'])}: las dos decisiones recortan, B algo más.",
+            ),
+        ],
+        size=12,
+    )
+
+
+def slide_bridge(prs, r: dict, img: Path, period: str) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "La diferencia es de nivel, no de indicador", "Descomposición", period)
+    half = Inches(6.6)
+    _picture(slide, img, MARGIN, y, half, H - y - Inches(0.5))
+    x2 = MARGIN + half + Inches(0.35)
+    b2, hri, equal = r["b2"], r["hri"], r["equal"]
+    _bullets(
+        slide,
+        x2,
+        y + Inches(0.15),
+        W - x2 - MARGIN,
+        [
+            (
+                "Paso 1 · Ordenar por HRI.",
+                f"Con la misma exigencia que hoy (HRI de {es(equal['hri_pct'], 2)} %), elegir las celdas con el HRI da "
+                f"{delta_pct(equal['production'], b2.production)} de producción. A cambio el b2 sube a {es(equal['b2_pct'], 2)} %.",
+            ),
+            (
+                "Paso 2 · Exigir más.",
+                f"Bajar el objetivo de {es(equal['hri_pct'], 2)} % a {es(r['target_hri'], 2)} % quita "
+                f"{meur(equal['production'] - hri.production)} ({delta_pct(hri.production, equal['production'])}).",
+            ),
+            (
+                "Resultado.",
+                f"{delta_pct(hri.production, b2.production)} neto. La zona de confort de HRI equivale a un b2 más estricto que el "
+                f"{es(r['target_b2'], 2)} % de hoy.",
+            ),
+            (
+                "Por qué no cuadra la escala.",
+                f"En toda la población el HRI es el {es(100 * r['actual_hri_pct'] / r['actual_b2_pct'], 0)} % del b2, pero en la "
+                f"cartera que se acepta es el {es(100 * b2.hri_pct / b2.b2_pct, 0)} %: en las mejores celdas los dos indicadores "
+                "se acercan.",
+            ),
+        ],
+        size=12.5,
+    )
+
+
+def slide_cells(prs, r: dict, img: Path, period: str) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "Qué celdas cambian", "Detalle", period)
+    left = Inches(7.4)
+    _picture(slide, img, MARGIN, y, left, H - y - Inches(0.45))
+    x2 = MARGIN + left + Inches(0.3)
+    w2 = W - x2 - MARGIN
+    g = r["groups"]
+    rows = [["Celdas", "Nº", "Producción", "b2", "HRI"]]
+    for label, key in (("Las aceptan los dos", "both"), ("Solo con b2", "only_b2"), ("Solo con HRI", "only_hri")):
+        d = g[key]
+        rows.append([label, str(d.cells), meur(d.production), es(d.b2_pct, 2, " %"), es(d.hri_pct, 2, " %")])
+    bottom = _table(slide, x2, y + Inches(0.1), w2, rows, col_w=[2.2, 0.6, 1.4, 0.9, 0.9], row_h=0.4, font_pt=11)
+    _bullets(
+        slide,
+        x2,
+        bottom + Inches(0.3),
+        w2,
+        [
+            (
+                "Coinciden en casi todo.",
+                f"{g['both'].cells} celdas y {meur(g['both'].production)} son comunes a las dos decisiones.",
+            ),
+            (
+                "Lo que el HRI deja fuera.",
+                f"{g['only_b2'].cells} celdas ({meur(g['only_b2'].production)}). Con un b2 de {es(g['only_b2'].b2_pct, 2)} % caben "
+                f"en la decisión de hoy, pero su HRI es {es(g['only_b2'].hri_pct, 2)} %, muy por encima del objetivo.",
+            ),
+            (
+                "Lo que el HRI deja entrar.",
+                f"{g['only_hri'].cells} celdas ({meur(g['only_hri'].production)}) con un b2 alto ({es(g['only_hri'].b2_pct, 2)} %) y "
+                f"un HRI moderado ({es(g['only_hri'].hri_pct, 2)} %).",
+            ),
+        ],
+        size=12,
+    )
+
+
+def slide_out_of_time(prs, r: dict, period: str) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "Fuera de muestra, ninguna cumple el objetivo de HRI", "Contraste", period)
+    b2, hri = r["b2"], r["hri"]
+    rows = [
+        [
+            "Decisión",
+            "b2 en la muestra",
+            "b2 después",
+            "HRI en la muestra",
+            "HRI después",
+            "Producción contratada después",
+        ],
+        [
+            f"A · b2 ≤ {es(r['target_b2'], 2)} %",
+            es(b2.b2_pct, 2, " %"),
+            es(b2.mr_b2_pct, 2, " %"),
+            es(b2.hri_pct, 2, " %"),
+            es(b2.mr_hri_pct, 2, " %"),
+            meur(b2.mr_production),
+        ],
+        [
+            f"B · HRI ≤ {es(r['target_hri'], 2)} %",
+            es(hri.b2_pct, 2, " %"),
+            es(hri.mr_b2_pct, 2, " %"),
+            es(hri.hri_pct, 2, " %"),
+            es(hri.mr_hri_pct, 2, " %"),
+            meur(hri.mr_production),
+        ],
+    ]
+    bottom = _table(
+        slide,
+        MARGIN,
+        y + Inches(0.1),
+        W - 2 * MARGIN,
+        rows,
+        col_w=[2.4, 1.5, 1.4, 1.6, 1.4, 2.6],
+        row_h=0.42,
+        font_pt=12,
+    )
+    _bullets(
+        slide,
+        MARGIN,
+        bottom + Inches(0.35),
+        W - 2 * MARGIN,
+        [
+            (
+                "Cómo se mide.",
+                "Las mismas celdas aceptadas, aplicadas a la cohorte posterior al periodo de estudio, con los impagos reales de lo "
+                "contratado (sin inferencia sobre los rechazados).",
+            ),
+            (
+                "La decisión con HRI no sale mejor.",
+                f"Su HRI posterior es {es(hri.mr_hri_pct, 2)} % frente a {es(b2.mr_hri_pct, 2)} % de la decisión de hoy, y su b2 "
+                f"{es(hri.mr_b2_pct, 2)} % frente a {es(b2.mr_b2_pct, 2)} %. La diferencia descansa en pocas celdas: se lee como "
+                "«no hay ventaja visible», no como «es peor».",
+            ),
+            (
+                "El nivel de HRI ha subido.",
+                f"En toda la población el HRI pasa de {es(r['actual_hri_pct'], 2)} % a {es(r['mr_actual_hri_pct'], 2)} % entre los "
+                f"dos periodos, mientras el b2 apenas se mueve ({es(r['actual_b2_pct'], 2)} % → {es(r['mr_actual_b2_pct'], 2)} %). "
+                "Un objetivo de HRI fijado con el periodo de estudio se queda corto después.",
+            ),
+        ],
+        size=12.5,
+    )
+
+
+def slide_closing(prs, r: dict) -> None:
+    slide = _blank(prs)
+    y = _header(slide, "Qué hay que decidir y qué falta", "Decisión y límites")
+    half = (W - 2 * MARGIN - Inches(0.5)) / 2
+    _text(slide, MARGIN, y, half, Inches(0.4), "Qué hay que decidir", size=15, bold=True, color=C_ACCENT)
+    b2 = r["b2"]
+    _bullets(
+        slide,
+        MARGIN,
+        y + Inches(0.5),
+        half,
+        [
+            (
+                "¿El objetivo de HRI debe ser equivalente o más estricto?",
+                f"Si la intención es mantener la exigencia de hoy, el objetivo equivalente es un HRI de {es(b2.hri_pct, 2)} %. "
+                f"Con {es(r['target_hri'], 2)} % se endurece la política y se pierde un "
+                f"{es(abs(100 * (r['hri'].production / b2.production - 1)))} % de producción.",
+            ),
+            (
+                "¿Con qué periodo se fija?",
+                "El HRI ha subido entre el periodo de estudio y el posterior más que el b2. Conviene revisar la zona de confort "
+                "con la cohorte reciente antes de adoptarla.",
+            ),
+            (
+                "¿Se extiende al resto de segmentos?",
+                "Solo se ha simulado el no premium. La equivalencia entre objetivos puede ser distinta en cada uno.",
+            ),
+        ],
+        size=12.5,
+    )
+    x2 = MARGIN + half + Inches(0.5)
+    _text(slide, x2, y, half, Inches(0.4), "Límites de la simulación", size=15, bold=True, color=C_RISK)
+    _bullets(
+        slide,
+        x2,
+        y + Inches(0.5),
+        half,
+        [
+            (
+                "Población experimental.",
+                "Los tres tramos de no premium juntos y sin suelos; en producción van separados y encadenados.",
+            ),
+            (
+                "Intervalos de confianza.",
+                "En las ejecuciones optimizadas por HRI el intervalo sigue calculándose en base b2.",
+            ),
+            ("Periodo posterior.", "Con HRI se conserva la máscara del periodo de estudio; no se reoptimiza."),
+            (
+                "Numerador escaso.",
+                "El HRI tiene pocos impagos por celda; el modelo que lo suaviza tiene señal, pero menos muestra que el de b2.",
+            ),
+            (
+                "Ingresos.",
+                "El modelo de riesgo no usa el tramo de ingresos, así que el suavizado es igual en los dos tramos.",
+            ),
+        ],
+        size=12.5,
+    )
+
+
+def build(runs_dir: Path, out_path: Path, segment: str, population: str, period: str, today: str | None = None) -> Path:
+    r = compare(runs_dir, segment)
+    img = out_path.parent / "images_hri"
+    charts = {
+        "production": save_chart(chart_production(r), img / "produccion.png"),
+        "bridge": save_chart(chart_bridge(r), img / "descomposicion.png") if r["equal"] else None,
+        "cells": save_chart(chart_cells(r), img / "celdas.png"),
+    }
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = W, H
+    d = date.today()
+    slide_title(prs, r, today or f"{d.day} {MESES[d.month - 1]} {d.year}", population)
+    slide_summary(prs, r, period)
+    slide_design(prs, r, period, population)
+    slide_results(prs, r, charts["production"], period)
+    if charts["bridge"]:
+        slide_bridge(prs, r, charts["bridge"], period)
+    slide_cells(prs, r, charts["cells"], period)
+    slide_out_of_time(prs, r, period)
+    slide_closing(prs, r)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(out_path))
+    return out_path
