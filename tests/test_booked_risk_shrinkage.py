@@ -157,12 +157,14 @@ class TestWhereItApplies:
         assert _booked_shrinkage_strength(self._settings()) == 0.0
         assert _booked_shrinkage_strength(self._settings(booked_risk_shrinkage_strength=25.0)) == 25.0
 
-    def test_ignored_when_the_run_optimises_hri(self):
+    def test_applies_when_the_run_optimises_hri(self):
+        """It used to be ignored there (b2 only): a b2-optimised run was shrunk and an HRI-optimised
+        one was not, so the two could not be compared."""
         from src.pipeline.cutoff_optimization import _booked_shrinkage_strength
 
         settings = self._settings(booked_risk_shrinkage_strength=25.0, risk_indicator="hri_h6", optimum_hri=1.0)
 
-        assert _booked_shrinkage_strength(settings) == 0.0
+        assert _booked_shrinkage_strength(settings) == 25.0
 
     def test_a_cell_with_exposure_and_no_loan_count_is_an_error(self):
         from src.model.booked_shrinkage import shrink_booked_summary
@@ -293,3 +295,65 @@ class TestConfidenceIntervalOnTheShrunkBasis:
 
         assert annual_coef * num == pytest.approx(headline[NUM][accepted].sum())
         assert annual_coef * den == pytest.approx(headline[DEN][accepted].sum())
+
+
+class TestHriPair:
+    H_NUM, H_DEN = "h_num_h6_boo", "h_den_h6_boo"
+
+    def _inputs(self, monkeypatch, with_hri_model: bool):
+        from src.model import booked_shrinkage
+
+        summary = pd.DataFrame(
+            {
+                "v0": [1, 1, 2],
+                "v1": [1, 2, 1],
+                NUM: [0.0, 30.0, 400.0],
+                DEN: [1000.0, 1000.0, 100000.0],
+                self.H_NUM: [0.0, 20.0, 900.0],
+                self.H_DEN: [500.0, 500.0, 50000.0],
+            }
+        )
+        rows = []
+        for v0, v1, n in ((1, 1, 3), (1, 2, 3), (2, 1, 5000)):
+            rows += [(v0, v1, "booked", 0.0, 10.0, 0.0, 5.0)] * n
+        loans = pd.DataFrame(
+            rows, columns=["v0", "v1", "status_name", "todu_30ever_h6", "todu_amt_pile_h6", "h_num_h6", "h_den_h6"]
+        )
+        monkeypatch.setattr(booked_shrinkage, "_model_rates", lambda cells, ri, variables: np.array([1.0, 2.0, 2.0]))
+        monkeypatch.setattr(
+            booked_shrinkage, "_hri_model_rates", lambda cells, ri, variables: np.array([1.0, 3.0, 2.0])
+        )
+        inference = {"hri_inference": {"best_model_info": {}}} if with_hri_model else {}
+        return summary, loans, inference
+
+    def test_both_pairs_are_shrunk_when_the_run_trained_the_hri_model(self, monkeypatch):
+        from src.model.booked_shrinkage import shrink_booked_summary
+
+        summary, loans, inference = self._inputs(monkeypatch, with_hri_model=True)
+
+        out = shrink_booked_summary(summary, loans, inference, VARIABLES, 25.0)
+
+        assert out[NUM].iloc[0] > 0 and out[self.H_NUM].iloc[0] > 0
+        assert out[NUM].sum() == pytest.approx(summary[NUM].sum())
+        assert out[self.H_NUM].sum() == pytest.approx(summary[self.H_NUM].sum())
+        pd.testing.assert_series_equal(out[self.H_DEN], summary[self.H_DEN])
+
+    def test_hri_is_left_raw_without_its_model(self, monkeypatch):
+        from src.model.booked_shrinkage import shrink_booked_summary
+
+        summary, loans, inference = self._inputs(monkeypatch, with_hri_model=False)
+
+        out = shrink_booked_summary(summary, loans, inference, VARIABLES, 25.0)
+
+        assert out[NUM].iloc[0] > 0
+        pd.testing.assert_series_equal(out[self.H_NUM], summary[self.H_NUM])
+
+    def test_a_model_without_signal_gives_a_flat_prior(self, monkeypatch):
+        from src.model import booked_shrinkage
+
+        cells = pd.DataFrame({"v0": [1, 2], "v1": [1, 1]})
+        inference = {"hri_inference": {"best_model_info": {"model": object(), "cv_mean_r2": -0.2}}}
+
+        rates = booked_shrinkage._hri_model_rates(cells, inference, VARIABLES)
+
+        np.testing.assert_array_equal(rates, np.ones(2))
