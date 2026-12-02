@@ -329,3 +329,71 @@ class TestReferenceRowsTable:
         baseline = reference_rows_table(meta)[2]
 
         assert "×" not in baseline[1] and "current volume" not in baseline[1]
+
+
+class TestRiskManagementQuestionsInTheMainDeck:
+    """Two of Bernard's questions were answered only in the risk-management deck: the score
+    distribution and the sensitivity to risk drift. CESP and high incomes stay as pending."""
+
+    @staticmethod
+    def _sens():
+        import pandas as pd
+
+        rows = []
+        for ko, kt, grid, shifts in (
+            (1.0, 1.0, 3.88, (36, 0)),
+            (1.15, 1.0, 4.19, (41, 4)),
+            (1.3, 1.3, 5.04, (float("nan"), 21)),
+        ):
+            for target, shift in zip((2.5, 4.0), shifts, strict=True):
+                rows.append(
+                    {
+                        "factor_online": ko,
+                        "factor_tienda": kt,
+                        "riesgo_parrilla_vigente_pct": grid,
+                        "objetivo_pct": target,
+                        "desplazamiento": shift,
+                        "produccion_mensual_eur": 20.0e6 - 1e6 * (ko - 1) * 10,
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    def test_sensitivity_table_marks_the_central_case_and_the_shifts(self):
+        from generate_apple_deck import sensitivity_rows
+
+        header, window, central, both = sensitivity_rows(self._sens(), drift=1.15)
+
+        assert header == ["Real risk vs the curve", "Current grid", "2.5% target", "4% target", "Production"]
+        assert window[0] == "As the window (no factor)" and window[3] == "no change"
+        assert central[0] == "Online +15% (central)" and central[1:4] == ["4.19%", "+41 points", "+4 points"]
+        assert both[0] == "Online and stores +30%" and both[2] == "not reachable"
+
+    def test_score_distribution_chart_builds(self):
+        import pandas as pd
+
+        from src.studies.apple.deck_charts import chart_score_distribution
+
+        b1 = pd.DataFrame(
+            {
+                "tramo": [1, 2, 3],
+                "score_min": [1, 28, 60],
+                "score_max": [27, 59, 99],
+                "tienda_demanda_pct": [5.0, 35.0, 60.0],
+                "online_demanda_pct": [17.0, 40.0, 43.0],
+            }
+        )
+
+        fig = chart_score_distribution(b1, 27.0)
+
+        texts = " ".join(t.get_text() for t in fig.axes[0].texts)
+        assert "stores 5.0%" in texts and "Online 17.0%" in texts and "(> 27)" in texts
+
+    def test_pending_items_quote_figures_only_when_known(self):
+        from generate_apple_deck import pending_simulations
+
+        with_data = pending_simulations(25.5, 31.3)
+        without = pending_simulations(None, None)
+
+        assert [title for title, _ in with_data] == ["Pending · CESP.", "Pending · High incomes."]
+        assert "26% of scored store demand" in with_data[0][1] and "About 31 applications a month" in with_data[1][1]
+        assert "%" not in without[0][1] and "applications a month" not in without[1][1]

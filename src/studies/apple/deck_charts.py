@@ -526,6 +526,50 @@ def risk_verdict(before: float, after: float) -> str:
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
+def chart_score_distribution(b1: pd.DataFrame, cutoff_score: float) -> plt.Figure:
+    """Scored demand by EFX bin, stores against Online, with the cutoff for new customers.
+
+    The shape is the message: stores sit higher on the score and neither channel piles up
+    next to the cutoffs, so shifting the grid moves approval smoothly. English twin of the
+    chart in the risk-management deck (``followup_deck.chart_score_distribution``).
+    """
+    fig, ax = plt.subplots(figsize=(12.2, 4.3))
+    x = np.arange(len(b1))
+    ax.bar(x - 0.2, b1["online_demanda_pct"], 0.38, color=CURRENT, label="Online (mature window)")
+    ax.bar(x + 0.2, b1["tienda_demanda_pct"], 0.38, color=PROPOSED, label="Stores (scored months)")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{int(a)}-{int(b)}" for a, b in zip(b1["score_min"], b1["score_max"], strict=True)])
+    below = b1["score_max"] <= cutoff_score
+    edge = int(below.sum()) - 0.5
+    top = max(b1["online_demanda_pct"].max(), b1["tienda_demanda_pct"].max()) * 1.18
+    ax.set_ylim(0, top)
+    ax.axvline(edge, color=INK, linewidth=1, linestyle=(0, (4, 3)))
+    ax.text(
+        edge + 0.12, top * 0.97, f"cutoff for new customers (> {cutoff_score:.0f})", fontsize=9, color=INK, va="top"
+    )
+    ax.text(
+        edge - 0.12,
+        top * 0.97,
+        f"below it: stores {num(b1.loc[below, 'tienda_demanda_pct'].sum(), 1, '%')}\n"
+        f"Online {num(b1.loc[below, 'online_demanda_pct'].sum(), 1, '%')}",
+        fontsize=9,
+        color=MUTED,
+        va="top",
+        ha="right",
+    )
+    _style(ax, ylabel="% of scored demand", xlabel="Equifax score (the 20 bins of the curve)")
+    # Upper right: the cutoff label sits upper left, and the legend covered it.
+    ax.legend(frameon=False, fontsize=9.5, loc="upper right", ncol=2)
+    ax.set_title(
+        "Stores score higher than Online, with no pile-up at any score",
+        fontsize=13,
+        fontweight="bold",
+        loc="left",
+        pad=14,
+    )
+    return fig
+
+
 def chart_seasonality(index: pd.DataFrame) -> plt.Figure:
     """The two seasonal profiles, which do not look alike.
 

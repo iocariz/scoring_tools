@@ -957,7 +957,103 @@ def slide_grids(prs, grids: pd.DataFrame, period: str = "") -> None:
     )
 
 
-def slide_closing(prs, meta: dict, facts: dict) -> None:
+def sensitivity_rows(sens: pd.DataFrame, drift: float) -> list[list[str]]:
+    """Drift sensitivity as a table: one row per risk factor, the shift each target needs.
+
+    ``sens`` is ``b2_sensibilidad_deriva.csv``; its factors are absolute against the curve, so
+    the row whose Online factor equals the study's drift (stores at 1) is the central case.
+    """
+    targets = sorted(sens["objetivo_pct"].unique())
+    rows = [["Real risk vs the curve", "Current grid"] + [f"{t:g}% target" for t in targets] + ["Production"]]
+    top = targets[-1]
+    for (ko, kt), group in sens.groupby(["factor_online", "factor_tienda"], sort=False):
+        if ko == 1 and kt == 1:
+            name = "As the window (no factor)"
+        elif kt == 1:
+            name = f"Online +{ac.num(100 * (ko - 1), 0)}%"
+        else:
+            name = f"Online and stores +{ac.num(100 * (ko - 1), 0)}%"
+        if abs(ko - drift) < 5e-5 and kt == 1 and abs(drift - 1) > 1e-9:
+            name += " (central)"
+        by_target = group.set_index("objetivo_pct")
+        shifts = []
+        for t in targets:
+            shift = by_target.loc[t, "desplazamiento"]
+            shifts.append(
+                "not reachable" if pd.isna(shift) else ("no change" if shift == 0 else f"+{shift:.0f} points")
+            )
+        production = by_target.loc[top, "produccion_mensual_eur"]
+        rows.append(
+            [name, pct_or_dash(group["riesgo_parrilla_vigente_pct"].iloc[0], 2)]
+            + shifts
+            + [f"{money_or_dash(production)}/mo" if pd.notna(production) else "—"]
+        )
+    return rows
+
+
+def slide_drift_sensitivity(prs, sens: pd.DataFrame, meta: dict, period: str = "") -> None:
+    """What happens to every target if risk at equal score runs above the curve.
+
+    Risk management's question (2026-11): the curve carries no trend. The central case already
+    multiplies Online's risk; this slide shows how far the answer moves with a larger factor.
+    """
+    slide = _blank(prs)
+    y = _header(slide, "If risk keeps rising at equal score", "Appendix · Sensitivity to risk drift", period)
+    drift = float(meta.get("online_factor_riesgo", 1.0) or 1.0)
+    rows = sensitivity_rows(sens, drift)
+    w = W - 2 * MARGIN
+    _table(
+        slide,
+        MARGIN,
+        y + Inches(0.1),
+        w,
+        rows,
+        col_w=[3.2, 1.4] + [1.4] * (len(rows[0]) - 3) + [1.5],
+        row_h=0.36,
+        font_pt=11,
+    )
+    top = rows[0][-2].replace(" target", "")
+    _text(
+        slide,
+        MARGIN,
+        y + Inches(0.1 + 0.36 * len(rows)) + Inches(0.25),
+        w,
+        Inches(1.6),
+        "Each row multiplies the risk of the curve by a factor and asks the same two questions: what risk the current "
+        "grid gives, and how many points the grid has to be shifted to meet each target. 'Production' is the monthly "
+        f"production at the {top} target.\n\n"
+        f"The study's central case is Online ×{ac.num(drift, 2)}: at equal score, its 2026 cohorts run that far above "
+        "the window the curve was estimated on. Stores carry no factor because their data to Jul 2026 shows no drift; "
+        "the rows with both channels are the prudent reference if it appears.",
+        size=11.5,
+        color=MUTED,
+        spacing=1.25,
+    )
+
+
+def pending_simulations(cesp_share_pct: float | None, high_income_per_month: float | None) -> list[tuple[str, str]]:
+    """Risk management's questions that are answered descriptively but not yet simulated."""
+    cesp = f" ({ac.num(cesp_share_pct, 0)}% of scored store demand)" if cesp_share_pct is not None else ""
+    income = (
+        f" About {ac.num(high_income_per_month, 0)} applications a month are approved today and would fall below the cutoff."
+        if high_income_per_month is not None
+        else ""
+    )
+    return [
+        (
+            "Pending · CESP.",
+            f"Store applications with CESP{cesp} are not income-checked: they score better on EFX, yet their recent "
+            "risk has converged with the rest. To simulate: the grid with a CESP-specific risk level, and the grid for "
+            "non-CESP only.",
+        ),
+        (
+            "Pending · High incomes.",
+            f"A lower cutoff for non-CESP applicants with income of €2,000 or more: demand recovered and at what risk.{income}",
+        ),
+    ]
+
+
+def slide_closing(prs, meta: dict, facts: dict, pending: list[tuple[str, str]] | None = None) -> None:
     slide = _blank(prs)
     y = _header(slide, "What is missing and what needs deciding", "Limitations and next steps")
     _text(slide, MARGIN, y, Inches(5.9), Inches(0.4), "Study limitations", size=15, bold=True, color=RISK)
@@ -1016,6 +1112,7 @@ def slide_closing(prs, meta: dict, facts: dict) -> None:
                 "Rerun with the full pipeline: reject inference, confidence intervals and swap-in / swap-out audit.",
             ),
             ("Measurement.", f"Review in {facts['h3_month']} with H3 and in {facts['h6_month']} with actual store H6."),
+            *(pending or []),
         ],
         size=12,
     )
@@ -1336,6 +1433,12 @@ def seasonal_years_label(meta: dict) -> str:
 
 def build(data_dir: Path, out_path: Path) -> Path:
     read = lambda name: pd.read_csv(data_dir / f"{name}.csv")  # noqa: E731
+
+    def read_optional(name: str) -> pd.DataFrame | None:
+        """Follow-up tables (b1–b4) are written by the same study but older output dirs lack them."""
+        path = data_dir / f"{name}.csv"
+        return pd.read_csv(path) if path.exists() else None
+
     curve, p1, p2 = read("curva_riesgo_online"), read("p1_online_actual"), read("p2_tienda_parrilla_online")
     stores_actuals = read("p1b_tienda_actual")
     meta = json.loads((data_dir / "periodos.json").read_text(encoding="utf-8"))
@@ -1364,6 +1467,10 @@ def build(data_dir: Path, out_path: Path) -> Path:
         "frontier": ac.chart_scenario_frontier(ladder, picks),
         "seasonality": ac.chart_seasonality(index),
     }
+    score_dist, sens = read_optional("b1_tienda_distribucion_score"), read_optional("b2_sensibilidad_deriva")
+    new_cutoff = p2.loc[p2["segmento"] == "New", "corte_efx"]
+    if score_dist is not None and not new_cutoff.empty:
+        charts["score_distribution"] = ac.chart_score_distribution(score_dist, float(new_cutoff.iloc[0]))
     paths = {name: ac.save_chart(fig, img_dir / f"{name}.png") for name, fig in charts.items()}
     logger.info(f"{len(paths)} charts in {img_dir}")
 
@@ -1455,7 +1562,28 @@ def build(data_dir: Path, out_path: Path) -> Path:
         f"{ac.num(meta['peso_tienda_propio_pct'], 0)}%.",
         period=f"Full years {p_seasonal}",
     )
-    slide_closing(prs, meta, facts)
+    if "score_distribution" in paths:
+        slide_chart(
+            prs,
+            "Where store demand sits on the score",
+            "Appendix · Score distribution",
+            paths["score_distribution"],
+            "Share of scored demand in each EFX bin. Stores score higher than Online and neither channel piles up "
+            "next to the cutoffs, so shifting the grid by a few points moves approval smoothly, with no cliff.",
+            period=p_mixed,
+        )
+    if sens is not None and not sens.empty:
+        slide_drift_sensitivity(prs, sens, meta, p_mixed)
+    cesp, incomes = read_optional("b3_tienda_cesp"), read_optional("b4_ingresos_score")
+    cesp_share = high_income = None
+    if cesp is not None:
+        row = cesp[(cesp["bloque"] == "meses_con_score") & (cesp["poblacion"] == "cesp")]
+        cesp_share = float(row["pct_demanda"].iloc[0]) if not row.empty else None
+    if incomes is not None:
+        rich = incomes[(incomes["poblacion"] == "total") & incomes["ingresos"].isin(["2000-2999", ">=3000"])]
+        if not rich.empty:
+            high_income = float(rich["swap_out_n"].sum()) / facts["stores_n_months"]
+    slide_closing(prs, meta, facts, pending_simulations(cesp_share, high_income))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out_path))
