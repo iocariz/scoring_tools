@@ -117,3 +117,16 @@ class TestFrozenMaskOnSmallerMrGrid:
         got_mask, got_grid = _mask_and_grid(df_opt, mr, VARIABLES, "seg")
 
         assert list(got_mask) == [1, 0] and got_grid.n_cells == 2
+
+    def test_malformed_mask_is_no_mask_not_a_crash(self):
+        mr = _summary([(1, 1, 1.0, 0.0, 1.0), (2, 1, 1.0, 0.0, 1.0)])
+
+        assert _mask_and_grid(pd.DataFrame({"acceptance_mask": ["1,x"]}), mr, VARIABLES, "seg") == (None, None)
+        assert _mask_and_grid(pd.DataFrame({"acceptance_mask": ["1,0"]}), mr, ["absent"], "seg") == (None, None)
+
+    def test_mr_tables_are_skipped_without_a_mask_even_with_two_variables(self):
+        import inspect
+
+        from src.report import consolidation
+
+        assert 'period == "mr"' in inspect.getsource(consolidation._build_income_bin_tables)

@@ -3943,7 +3943,7 @@ def _mask_and_grid(
             grid = CellGrid.from_summary(pd.read_csv(fallback_summary_path), variables)
             if len(mask) == grid.n_cells:
                 return mask, grid
-    except (pd.errors.ParserError, OSError, ValueError, KeyError) as e:
+    except Exception as e:  # a malformed artifact must never abort the workbook
         logger.warning(f"[{seg_name}] Could not decode acceptance_mask: {e}")
         return None, None
     logger.warning(f"[{seg_name}] acceptance_mask length ({len(mask)}) does not match grid cells ({own_cells})")
@@ -3996,8 +3996,9 @@ def _build_income_bin_tables(
     mask, grid = _mask_and_grid(
         df_opt, df_sum, variables, seg_name, fallback_summary_path=data_dir / "data_summary_desagregado_base.csv"
     )
-    if mask is None and len(variables) > 2:
-        # The 2-variable cut map cannot express an N-variable policy: it would reject everything.
+    if mask is None and (len(variables) > 2 or period == "mr"):
+        # The 2-variable cut map cannot express an N-variable policy, and the MR solution file
+        # carries no cut columns at all: either way it would reject everything.
         logger.warning(f"[{seg_name}] No usable acceptance mask for the {period} income-bin tables; skipping them.")
         return []
 
