@@ -33,6 +33,11 @@ run_sensitivity = true
 sensitivity_levels = [-30, -20, -10, -5, 5, 10, 20, 30]
 base_scenario_only = true
 
+# Thin-cell shrinkage of booked risk (0 = off). Calibrated on the 2026-12 extract against the MR
+# cohort: k = 25 gives 95% of the achievable gain in out-of-time cell-rate error (37.1 -> 14.2;
+# floor 12.9 at k = 200) for -6.8% proposed production (k = 50: -8.3%, 98%).
+booked_risk_shrinkage_strength = 25.0
+
 pareto_n_points  = 100
 
 # Swap-in (repesca) constraints (optional) - limit swap-in exposure inside the MILP solver.
