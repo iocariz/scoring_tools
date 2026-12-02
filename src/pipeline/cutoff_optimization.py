@@ -54,25 +54,18 @@ class OptimizationResult:
 
 
 def _booked_shrinkage_strength(settings: PreprocessingSettings, quiet: bool = False) -> float:
-    """The shrinkage strength this run applies to the booked b2 surface (0 = none).
+    """The shrinkage strength this run applies to the booked risk surface (0 = none).
 
-    It only touches the b2 pair, so on an HRI-optimised run it would move the displayed b2 of
-    the accepted set without touching the surface the optimiser reads: skipped there. The MR
-    period is always evaluated on raw outcomes — an honest out-of-time read of a frozen policy,
-    but a different basis from the main period when the MR mask is re-optimised.
+    b2 is always shrunk; on an HRI-optimised run the HRI pair is shrunk too, toward the HRI
+    model the run trains (``shrink_booked_summary``), so the optimiser reads a shrunk surface
+    whichever indicator it targets. The MR period is always evaluated on raw outcomes — an
+    honest out-of-time read of a frozen policy, but a different basis from the main period
+    when the MR mask is re-optimised.
     """
     strength = settings.booked_risk_shrinkage_strength
     if strength <= 0:
         return 0.0
     segment = settings.segment_filter
-    if settings.risk_indicator != "b2_ever_h6":
-        if quiet:
-            return 0.0
-        logger.warning(
-            f"[{segment}] booked_risk_shrinkage_strength is ignored: it applies to b2 only and this run "
-            f"optimises {settings.risk_indicator}."
-        )
-        return 0.0
     if settings.mr_reoptimize_cutoffs and not settings.fixed_cutoffs and not quiet:
         logger.warning(
             f"[{segment}] booked_risk_shrinkage_strength shrinks the main period only: the MR re-optimisation "

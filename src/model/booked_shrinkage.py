@@ -25,6 +25,8 @@ from src.core.constants import Columns, StatusName, Suffixes
 
 RISK_NUM = "todu_30ever_h6"
 RISK_DEN = "todu_amt_pile_h6"
+HRI_NUM = "h_num_h6"
+HRI_DEN = "h_den_h6"
 
 
 def shrunk_numerators(
@@ -154,17 +156,7 @@ def shrink_booked_summary(
 
     booked = data_booked[data_booked[Columns.STATUS_NAME] == StatusName.BOOKED.value]
     booked, _ = mask_incomplete_outcome_pairs(booked)
-    counts = booked[booked[RISK_DEN].notna()].groupby(variables).size().rename("_loans").reset_index()
-    cells = booked_summary[variables].merge(counts, on=variables, how="left", validate="one_to_one")
-
-    eligible_without_count = cells["_loans"].isna() & (booked_summary[RISK_DEN + Suffixes.BOOKED].to_numpy() > 0)
-    if eligible_without_count.any():
-        # A cell with exposure has loans: a missing count means the keys did not join, and the
-        # cell would silently take the pure prior.
-        raise ValueError(
-            f"Booked risk shrinkage: {int(eligible_without_count.sum())} cell(s) with exposure have no loan count "
-            "(grid keys of the booked summary and the booked loans do not match)."
-        )
+    loans = _cell_loan_counts(booked_summary, booked, variables, RISK_DEN)
 
     model_variables = risk_inference.get("model_variables") or variables
     blind_to = [v for v in variables if v not in model_variables]
@@ -174,4 +166,61 @@ def shrink_booked_summary(
             "those bins and thin cells lose part of that structure."
         )
     model_rate = _model_rates(booked_summary, risk_inference, variables)
-    return shrink_booked_cell_risk(booked_summary, cells["_loans"], model_rate, prior_strength)
+    result = shrink_booked_cell_risk(booked_summary, loans, model_rate, prior_strength)
+
+    # HRI pair: only when this run trained the HRI model pair (risk_indicator='hri_h6'), which is
+    # also when the optimiser reads the HRI surface. Both pairs are then shrunk, so the b2 shown
+    # beside an HRI-optimised policy is on the same basis as in a b2-optimised run.
+    hri_cols = {HRI_NUM + Suffixes.BOOKED, HRI_DEN + Suffixes.BOOKED}
+    if risk_inference.get("hri_inference") is not None and hri_cols <= set(result.columns) and HRI_DEN in booked:
+        hri_loans = _cell_loan_counts(result, booked, variables, HRI_DEN)
+        result = shrink_booked_cell_risk(
+            result,
+            hri_loans,
+            _hri_model_rates(result, risk_inference, variables),
+            prior_strength,
+            num_col=HRI_NUM + Suffixes.BOOKED,
+            den_col=HRI_DEN + Suffixes.BOOKED,
+        )
+    return result
+
+
+def _cell_loan_counts(booked_summary: pd.DataFrame, booked: pd.DataFrame, variables: list[str], den: str) -> pd.Series:
+    """Booked loans with a realised *den* per row of *booked_summary* (the credibility of each cell)."""
+    counts = booked[booked[den].notna()].groupby(variables).size().rename("_loans").reset_index()
+    cells = booked_summary[variables].merge(counts, on=variables, how="left", validate="one_to_one")
+    without_count = cells["_loans"].isna() & (booked_summary[den + Suffixes.BOOKED].to_numpy() > 0)
+    if without_count.any():
+        # A cell with exposure has loans: a missing count means the keys did not join, and the
+        # cell would silently take the pure prior.
+        raise ValueError(
+            f"Booked risk shrinkage: {int(without_count.sum())} cell(s) with exposure have no loan count "
+            f"for {den} (grid keys of the booked summary and the booked loans do not match)."
+        )
+    return cells["_loans"]
+
+
+def _hri_model_rates(cells: pd.DataFrame, risk_inference: dict, variables: list[str]) -> np.ndarray:
+    """The HRI rate model's prediction per cell; a flat rate when the fit carries no signal.
+
+    The HRI numerator is sparse, and a signal-free fit extrapolates absurd rates. The pipeline
+    then uses a flat prior for the rejected demand; the same rule here makes the shrinkage pull
+    thin cells toward the segment's own rate, which is the honest prior without a model.
+    """
+    from src.model.inference_optimized import _hri_fit_has_no_signal, _is_tree_model, _observed_hri_cap
+    from src.model.models import prepare_model_input, transform_variables
+
+    hri = risk_inference["hri_inference"]
+    model = hri["best_model_info"]["model"]
+    if _hri_fit_has_no_signal(hri["best_model_info"].get("cv_mean_r2", 0.0), _is_tree_model(model)):
+        logger.warning(
+            "Booked risk shrinkage (HRI): the HRI model has no signal — thin cells shrink to the segment rate."
+        )
+        return np.ones(len(cells), dtype=float)
+    model_variables = risk_inference.get("model_variables") or variables
+    features = prepare_model_input(
+        transform_variables(cells[variables].copy(), model_variables), hri["features"], model
+    )
+    cap = _observed_hri_cap(hri.get("all_data"))
+    upper = cap if cap is not None and np.isfinite(cap) and cap > 0 else None
+    return np.clip(np.asarray(model.predict(features), dtype=float), 0, upper)
