@@ -134,6 +134,12 @@ uv run python generate_hri_deck.py --runs-dir output/exp_hri --segment exp-no-pr
 # b2 1.10%). I.e. the HRI comfort zone is STRICTER than the b2 one (neutral would be 0.96%), and the indicators rank cells alike
 # (Spearman 0.91). Out of time (MR, raw booked): A 0.99% b2 / 0.96% HRI, B 1.04% / 0.99% — no visible advantage for the HRI decision.
 
+# UPDATE 2026-12-03 — comfort zones revised by the business to b2 1.10% / HRI 0.95% (runs under output/exp_hri_110_095/{A,B}; the
+# committed deck is built from them: `--runs-dir output/exp_hri_110_095 --equivalence-runs output/exp_hri/all_b2 output/exp_hri/all_hri`).
+# b2 decision €96.9M with HRI 0.976%; HRI decision €92.4M (−4.7%) with b2 1.08%; at equal exigency HRI ordering gives €97.3M (+0.4%,
+# b2 1.12%). Still not equivalent (neutral HRI would be 0.98%, ratio 0.89 on the accepted book vs 0.86 implied), but the gap halved
+# against the 1.05% / 0.91% pair above (−8.4%), and the indicator's own effect is now nil. Note the pipeline's B decision sits on a
+# thinned frontier (risk_step 0.05 → HRI 0.945, €92.4M); the exact MILP optimum at HRI ≤ 0.95% is €92.9M (−4.1%).
 # Equivalence by segment (deck slide 9, 10 slides in all): with two batches of EVERY segment under <runs-dir>/all_b2 and
 # <runs-dir>/all_hri (or --equivalence-runs B2_DIR HRI_DIR), each segment's b2 decision is valued on its HRI surface and its HRI is
 # the target that keeps today's exigency. HRI mode refuses the shared modelling supersegment, so both batches run on a copy of
