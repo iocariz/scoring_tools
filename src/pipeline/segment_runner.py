@@ -315,6 +315,12 @@ def _resolve_resimulation_model_path(output: OutputPaths, config_path: str, segm
 
     if modelling_ss:
         ss_dirs = sorted((output_root / f"_supersegment_{modelling_ss}" / "models").glob("model_*"), reverse=True)
+        if seg_cfg.get("risk_indicator") == "hri_h6":
+            # A later batch of b2-only members may have retrained the supersegment without the
+            # HRI pair: take the newest model that carries it (none → the newest, refused loudly).
+            from src.model.persistence import has_hri_pair
+
+            ss_dirs = [d for d in ss_dirs if has_hri_pair(d)] or ss_dirs
         if ss_dirs:
             logger.info(f"[{segment}] Resimulation: using modelling supersegment '{modelling_ss}' model.")
             return str(ss_dirs[0])

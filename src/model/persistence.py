@@ -178,8 +178,14 @@ _HRI_TRAINING_COLUMNS = ("h_num_h6", "h_den_h6", "n_observations")
 
 
 def has_hri_pair(model_dir: str | Path) -> bool:
-    """Does this versioned model directory carry the HRI model pair?"""
-    return (Path(model_dir) / HRI_PAIR_FILENAME).is_file()
+    """Does this versioned model directory carry a complete (signed) HRI model pair?
+
+    The sidecar is written last, so a save that died halfway does not count: the directory is
+    then treated as having no pair (retrained under ``--reuse-models``) instead of failing the
+    integrity check in every member segment.
+    """
+    path = Path(model_dir) / HRI_PAIR_FILENAME
+    return path.is_file() and path.with_name(path.name + SIDE_CAR_SUFFIX).is_file()
 
 
 def save_hri_pair(model_dir: str | Path, hri_inference: dict, den_model: Any) -> Path:
@@ -200,7 +206,9 @@ def save_hri_pair(model_dir: str | Path, hri_inference: dict, den_model: Any) ->
         "den_model": den_model,
     }
     path = Path(model_dir) / HRI_PAIR_FILENAME
-    joblib.dump(payload, path)
+    tmp = path.with_name(path.name + ".tmp")
+    joblib.dump(payload, tmp)
+    os.replace(tmp, path)
     write_integrity_sidecar(path)
     return path
 

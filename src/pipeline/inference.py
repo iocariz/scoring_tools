@@ -266,13 +266,16 @@ def run_inference_phase(
         # model. Stashed on risk_inference so the repesca fill downstream
         # (compute_pre_reject_inference_data) can invert rate x den -> h_num.
         # The b2 pair above still trains — both indicators stay reported.
-        if wants_hri or train_hri_pair:
-            missing = [c for c in ("h_num_h6", "h_den_h6") if c not in settings.indicators]
-            if missing:
-                raise ValueError(
-                    f"[{segment}] The HRI model pair was requested but `indicators` lacks {missing} "
-                    "(a member segment optimises HRI and the data or the base configuration has no HRI columns)."
-                )
+        missing_hri = [c for c in ("h_num_h6", "h_den_h6") if c not in settings.indicators]
+        if train_hri_pair and not wants_hri and missing_hri:
+            # Asked for on behalf of a member segment (supersegment training on the base config).
+            # Without the columns only that member can fail — and it will, loudly, when it finds
+            # no pair to load. The b2 members of the supersegment must still get their model.
+            logger.warning(
+                f"[{segment}] The HRI model pair was requested for a member segment but `indicators` lacks "
+                f"{missing_hri} — the pair is NOT trained; segments that optimise HRI on this model will fail."
+            )
+        elif wants_hri or train_hri_pair:
             logger.info(f"[{segment}] Training HRI model pair")
             hri_inference = inference_pipeline(
                 data=train_data,
