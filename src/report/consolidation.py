@@ -124,6 +124,9 @@ class ConsolidatedMetrics:
     optimum_production_ci_upper: float = 0.0
     optimum_risk_ci_lower: float = 0.0
     optimum_risk_ci_upper: float = 0.0
+    # HRI interval of the optimum: NaN when the run carries none (never shown as a zero-width band)
+    optimum_hri_ci_lower: float = float("nan")
+    optimum_hri_ci_upper: float = float("nan")
 
     # Calculated risk properties (as percentage, e.g. 1.5 means 1.5%)
     @cached_property
@@ -402,6 +405,8 @@ class ConsolidatedMetrics:
                     "optimum_hri_pct": self.optimum_hri,
                     "optimum_h_num_h6": self.optimum_h_num_h6,
                     "optimum_h_den_h6": self.optimum_h_den_h6,
+                    "hri_ci_lower": self.optimum_hri_ci_lower,
+                    "hri_ci_upper": self.optimum_hri_ci_upper,
                     "swap_in_hri_pct": self.swap_in_hri,
                     "swap_in_h_num_h6": self.swap_in_h_num_h6,
                     "swap_in_h_den_h6": self.swap_in_h_den_h6,
@@ -787,6 +792,8 @@ def extract_metrics_from_table(df: pd.DataFrame) -> dict[str, dict[str, float]]:
                     metrics["optimum"]["risk_ci_lower"] = float(row[col]) if pd.notna(row[col]) else 0
                 elif "risk_ci_upper" in col_lower:
                     metrics["optimum"]["risk_ci_upper"] = float(row[col]) if pd.notna(row[col]) else 0
+                elif col_lower in ("hri_ci_lower", "hri_ci_upper") and pd.notna(row[col]):
+                    metrics["optimum"][col_lower] = float(row[col])
 
     # Read total_demand from explicit column, else derive from rejection rate
     actual_prod = metrics["actual"]["production"]
@@ -1123,6 +1130,27 @@ def patch_consolidated_production_from_segment_audits(
     return work
 
 
+def _combined_hri_ci(segments: list[dict], agg_num: float, agg_den: float) -> tuple[float, float]:
+    """HRI interval of a group from its segments' intervals (same rule as the b2 one: independent
+    segments, standard errors weighted by each segment's share of the HRI exposure).
+
+    NaN when no segment carries an interval, and also when a segment with HRI exposure lacks one:
+    its exposure is in the group's point, so a band built from the others would look tighter than
+    the evidence (missing evidence is never shown as a pass).
+    """
+    with_ci = [s for s in segments if pd.notna(s.get("hri_lower")) and pd.notna(s.get("hri_upper"))]
+    uncovered = any(s.get("hri_den", 0) > 0 for s in segments if s not in with_ci)
+    if not with_ci or uncovered or not agg_den or pd.isna(agg_den):
+        return float("nan"), float("nan")
+    z_95 = 1.96
+    variance = sum(
+        ((s["hri_den"] / agg_den) * max(s["hri_upper"] - s["hri_lower"], 0.0) / (2 * z_95)) ** 2 for s in with_ci
+    )
+    point = 100.0 * agg_num / agg_den
+    half_width = z_95 * float(np.sqrt(variance))
+    return max(point - half_width, 0.0), point + half_width
+
+
 def aggregate_metrics(
     metrics_list: list[dict[str, dict[str, float]]],
     multiplier: float = float(DEFAULT_RISK_MULTIPLIER),
@@ -1242,6 +1270,9 @@ def aggregate_metrics(
                         "risk_lower": float(risk_lower) if pd.notna(risk_lower) else risk_point,
                         "risk_upper": float(risk_upper) if pd.notna(risk_upper) else risk_point,
                         "risk_den": risk_den,
+                        "hri_lower": metrics[key].get("hri_ci_lower"),
+                        "hri_upper": metrics[key].get("hri_ci_upper"),
+                        "hri_den": float(metrics[key].get("h_den_h6", 0) or 0),
                     }
                 )
 
@@ -1256,6 +1287,10 @@ def aggregate_metrics(
             aggregated[key].setdefault("risk_ci_lower", 0)
             aggregated[key].setdefault("risk_ci_upper", 0)
             continue
+
+        aggregated[key]["hri_ci_lower"], aggregated[key]["hri_ci_upper"] = _combined_hri_ci(
+            segments, aggregated[key].get("h_num_h6", 0), aggregated[key].get("h_den_h6", 0)
+        )
 
         # Combine production CIs using variance addition (assumes independence)
         # for consistency with risk CI aggregation.
@@ -1443,6 +1478,8 @@ def consolidate_segments(
                         optimum_production_ci_upper=agg["optimum"].get("production_ci_upper", 0),
                         optimum_risk_ci_lower=agg["optimum"].get("risk_ci_lower", 0),
                         optimum_risk_ci_upper=agg["optimum"].get("risk_ci_upper", 0),
+                        optimum_hri_ci_lower=agg["optimum"].get("hri_ci_lower", float("nan")),
+                        optimum_hri_ci_upper=agg["optimum"].get("hri_ci_upper", float("nan")),
                     )
                     results.append(_consolidated_row(consolidated, carried))
                     supersegment_data[ss_name] = agg
@@ -1498,6 +1535,8 @@ def consolidate_segments(
                     optimum_production_ci_upper=metrics["optimum"].get("production_ci_upper", 0),
                     optimum_risk_ci_lower=metrics["optimum"].get("risk_ci_lower", 0),
                     optimum_risk_ci_upper=metrics["optimum"].get("risk_ci_upper", 0),
+                    optimum_hri_ci_lower=metrics["optimum"].get("hri_ci_lower", float("nan")),
+                    optimum_hri_ci_upper=metrics["optimum"].get("hri_ci_upper", float("nan")),
                 )
                 results.append(_consolidated_row(consolidated, carried))
 
@@ -1546,6 +1585,8 @@ def consolidate_segments(
                     optimum_production_ci_upper=total_agg["optimum"].get("production_ci_upper", 0),
                     optimum_risk_ci_lower=total_agg["optimum"].get("risk_ci_lower", 0),
                     optimum_risk_ci_upper=total_agg["optimum"].get("risk_ci_upper", 0),
+                    optimum_hri_ci_lower=total_agg["optimum"].get("hri_ci_lower", float("nan")),
+                    optimum_hri_ci_upper=total_agg["optimum"].get("hri_ci_upper", float("nan")),
                 )
                 results.append(_consolidated_row(total_consolidated, carried))
 
@@ -1597,6 +1638,8 @@ def consolidate_segments(
         "optimum_hri_pct",
         "optimum_h_num_h6",
         "optimum_h_den_h6",
+        "hri_ci_lower",
+        "hri_ci_upper",
         "swap_in_hri_pct",
         "swap_in_h_num_h6",
         "swap_in_h_den_h6",
@@ -2329,6 +2372,8 @@ _PCT_COLS = {
     "risk_delta_pct",
     "risk_ci_lower",
     "risk_ci_upper",
+    "hri_ci_lower",
+    "hri_ci_upper",
     "actual_rejection_rate_pct",
     "optimum_rejection_rate_pct",
     "actual_system_rejection_rate_pct",
@@ -2448,6 +2493,8 @@ _COLUMN_LABELS = {
     "production_ci_upper": "Production CI Upper (€)",
     "risk_ci_lower": "Risk CI Lower (%)",
     "risk_ci_upper": "Risk CI Upper (%)",
+    "hri_ci_lower": "HRI CI Lower (%)",
+    "hri_ci_upper": "HRI CI Upper (%)",
 }
 
 
@@ -5481,6 +5528,7 @@ def export_consolidated_excel(
                     f"{tr_main.get('optimum_hri_pct', 0):.2f}%",
                     delta_str=f"{hri_d:+.2f} pp",
                     delta_positive=hri_d <= 0,
+                    ci_str=_ci_pct(tr_main, "hri_ci_lower", "hri_ci_upper"),
                 )
             if has_hri_mr:
                 mr_hri_d = tr_mr.get("optimum_hri_pct", 0) - tr_mr.get("actual_hri_pct", 0)

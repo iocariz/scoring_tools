@@ -6,6 +6,7 @@ from joblib import Parallel, delayed
 from loguru import logger
 
 from src.core.constants import DEFAULT_N_BOOTSTRAPS, DEFAULT_RISK_MULTIPLIER
+from src.core.risk_indicators import B2_H6, RiskIndicator
 from src.core.utils import (
     MAX_PARALLEL_JOBS,
     calculate_b2_ever_h6,
@@ -35,20 +36,27 @@ class _RepescaBootstrapContext:
         rep_cells: pd.DataFrame,
         spec: "CutoffSpec",
         variables: list[str],
+        indicator: RiskIndicator = B2_H6,
     ) -> None:
-        rep_cols = ["oa_amt_h0_rep", "todu_30ever_h6_rep", "todu_amt_pile_h6_rep"]
+        num_rep, den_rep = f"{indicator.num_col}_rep", f"{indicator.den_col}_rep"
+        rep_cols = ["oa_amt_h0_rep", num_rep, den_rep]
         accepted = spec.classify(rep_cells)
         acc = rep_cells.loc[accepted, variables + [c for c in rep_cols if c in rep_cells.columns]]
 
         cell_pos = {tuple(row): i for i, row in enumerate(map(tuple, acc[variables].values))}
         n_cells = len(cell_pos)
         self.rep_oa = acc["oa_amt_h0_rep"].to_numpy(float) if "oa_amt_h0_rep" in acc.columns else np.zeros(n_cells)
-        self.rep_num = (
-            acc["todu_30ever_h6_rep"].to_numpy(float) if "todu_30ever_h6_rep" in acc.columns else np.zeros(n_cells)
+        self.rep_num = acc[num_rep].to_numpy(float) if num_rep in acc.columns else np.zeros(n_cells)
+        self.rep_den = acc[den_rep].to_numpy(float) if den_rep in acc.columns else np.zeros(n_cells)
+        # Does the rejected demand carry this indicator at all? The b2 pair always does. The HRI
+        # pair is modelled only when the run optimises HRI; otherwise the cells hold zeros (or
+        # NaN) and the headline HRI is booked only — blending would then mislabel the basis.
+        self.has_risk_pair = indicator is B2_H6 or (
+            den_rep in rep_cells.columns and float(np.nansum(rep_cells[den_rep].to_numpy(float))) > 0
         )
-        self.rep_den = (
-            acc["todu_amt_pile_h6_rep"].to_numpy(float) if "todu_amt_pile_h6_rep" in acc.columns else np.zeros(n_cells)
-        )
+        if indicator is not B2_H6:
+            self.rep_num = np.nan_to_num(self.rep_num, nan=0.0)
+            self.rep_den = np.nan_to_num(self.rep_den, nan=0.0)
 
         amt_col = "oa_amt_h0" if "oa_amt_h0" in rejected_loans.columns else "oa_amt"
         loan_pos = np.array([cell_pos.get(k, -1) for k in map(tuple, rejected_loans[variables].values)], dtype=np.int64)
@@ -92,8 +100,9 @@ class _ShrinkageBootstrapContext:
 
     POS_COL = "_shrink_cell_pos"
 
-    def __init__(self, shrinkage, grid: CellGrid, spec: "CutoffSpec") -> None:
+    def __init__(self, shrinkage, grid: CellGrid, spec: "CutoffSpec", indicator: RiskIndicator = B2_H6) -> None:
         self.shrinkage = shrinkage
+        self.indicator = indicator
         self.grid = grid
         self.n_cells = grid.n_cells
         self.accepted = spec.classify(grid.cell_data[grid.variables]).to_numpy(dtype=bool)
@@ -109,9 +118,10 @@ class _ShrinkageBootstrapContext:
 
     def accepted_sums(self, sample: pd.DataFrame) -> tuple[float, float]:
         pos = sample[self.POS_COL].to_numpy(dtype=np.int64)
-        num = sample["todu_30ever_h6"].to_numpy(dtype=float)
-        den = sample["todu_amt_pile_h6"].to_numpy(dtype=float)
-        ok = (pos >= 0) & ~np.isnan(num) & ~np.isnan(den)  # joint completeness, as in the aggregation
+        num, den, has_outcome = self.indicator.outcome_sums(
+            sample[self.indicator.num_col], sample[self.indicator.den_col]
+        )
+        ok = (pos >= 0) & has_outcome  # the indicator's completeness rule, as in the aggregation
         cell_num = np.bincount(pos[ok], weights=num[ok], minlength=self.n_cells)
         cell_den = np.bincount(pos[ok], weights=den[ok], minlength=self.n_cells)
         cell_loans = np.bincount(pos[ok], minlength=self.n_cells)
@@ -128,6 +138,7 @@ def _bootstrap_worker(
     repesca_production: float = 0.0,
     rep_ctx: "_RepescaBootstrapContext | None" = None,
     shrink_ctx: "_ShrinkageBootstrapContext | None" = None,
+    indicator: RiskIndicator = B2_H6,
 ) -> tuple[float, float, float]:
     """Worker function for bootstrap resampling.
 
@@ -158,11 +169,12 @@ def _bootstrap_worker(
     production_booked = passed_df[prod_col].sum() if not passed_df.empty else 0.0
 
     # Joint completeness (audit F1 / #41 rule): a loan with a partial H6 outcome is
-    # excluded from BOTH risk sums — production above still counts it.
+    # excluded from BOTH risk sums — production above still counts it. For a sparse-numerator
+    # indicator (HRI) a missing numerator is 'no event', not a missing outcome.
     if not passed_df.empty:
-        complete = passed_df["todu_30ever_h6"].notna() & passed_df["todu_amt_pile_h6"].notna()
-        risk_num = passed_df.loc[complete, "todu_30ever_h6"].sum()
-        risk_den = passed_df.loc[complete, "todu_amt_pile_h6"].sum()
+        loan_num, loan_den, _ = indicator.outcome_sums(passed_df[indicator.num_col], passed_df[indicator.den_col])
+        risk_num = float(loan_num.sum())
+        risk_den = float(loan_den.sum())
     else:
         risk_num = 0.0
         risk_den = 0.0
@@ -179,6 +191,10 @@ def _bootstrap_worker(
         rep_rng = np.random.RandomState(None if random_state is None else (random_state + 7919) % (2**31 - 1))
         rep_prod, rep_num, rep_den = rep_ctx.resample(rep_rng)
         production = (production_booked * annual_coef) + rep_prod
+    else:
+        production = (production_booked * annual_coef) + repesca_production
+
+    if rep_ctx is not None and rep_ctx.has_risk_pair:
         # Blend on the optimizer's basis: the cell `_boo`/`_rep` aggregates are
         # both annualized there, so the booked sums get annual_coef here too
         # (a pure booked ratio cancels the coef; the blend weights do not).
@@ -189,13 +205,11 @@ def _bootstrap_worker(
             as_percentage=False,
             decimals=6,
         )
+    elif shrink_ctx is not None:
+        # No reject-inferred component for this indicator: the headline is the shrunk booked rate.
+        risk_blended = calculate_b2_ever_h6(risk_num, risk_den, multiplier=multiplier, as_percentage=False, decimals=6)
     else:
-        production = (production_booked * annual_coef) + repesca_production
-        risk_blended = (
-            calculate_b2_ever_h6(risk_num, risk_den, multiplier=multiplier, as_percentage=False, decimals=6)
-            if shrink_ctx is not None
-            else float("nan")
-        )
+        risk_blended = float("nan")
 
     return production, float(risk_blended), float(risk_booked)
 
@@ -217,9 +231,14 @@ def calculate_bootstrap_intervals(
     rejected_loans: pd.DataFrame | None = None,
     rep_cells: pd.DataFrame | None = None,
     shrinkage: object | None = None,
+    indicator: RiskIndicator = B2_H6,
 ) -> dict[str, float | str]:
     """
     Calculate confidence intervals for Risk and Production using bootstrap resampling.
+
+    *indicator* selects the outcome pair the risk interval is computed on (default b2; pass
+    ``HRI_H6`` with ``multiplier=1.0`` and the HRI shrinkage for the HRI of the same policy).
+    The returned keys keep their ``risk_*`` names whatever the indicator.
 
     *shrinkage* (a ``CellShrinkage``, with *grid*) puts the booked component of ``risk_ci_*``
     on the shrunk basis of the headline; ``risk_booked_ci_*`` stays on raw outcomes.
@@ -266,7 +285,7 @@ def calculate_bootstrap_intervals(
         realized basis), and ``risk_ci_basis``.
     """
 
-    logger.info(f"Calculating {confidence_level:.0%} CI with {n_bootstraps} bootstraps...")
+    logger.info(f"Calculating {confidence_level:.0%} CI with {n_bootstraps} bootstraps ({indicator.key})...")
 
     if data_booked.empty:
         logger.warning("Bootstrap CI: data_booked is empty — returning zero CIs")
@@ -279,6 +298,9 @@ def calculate_bootstrap_intervals(
             "risk_booked_ci_lower": 0.0,
             "risk_booked_ci_upper": 0.0,
         }
+    missing = [c for c in (indicator.num_col, indicator.den_col) if c not in data_booked.columns]
+    if missing:
+        raise ValueError(f"Bootstrap CI: data_booked has no {missing} — cannot compute the {indicator.key} interval.")
     if len(data_booked) < 10:
         logger.warning(f"Bootstrap CI: only {len(data_booked)} row(s) in data_booked — CIs may be unreliable")
 
@@ -306,7 +328,7 @@ def calculate_bootstrap_intervals(
         and variables
     ):
         try:
-            rep_ctx = _RepescaBootstrapContext(rejected_loans, rep_cells, spec, list(variables))
+            rep_ctx = _RepescaBootstrapContext(rejected_loans, rep_cells, spec, list(variables), indicator)
         except Exception:
             logger.warning(
                 "Bootstrap CI: failed to build the repesca resampling context — "
@@ -318,7 +340,7 @@ def calculate_bootstrap_intervals(
     shrink_ctx: _ShrinkageBootstrapContext | None = None
     if shrinkage is not None:
         if isinstance(grid, CellGrid):
-            shrink_ctx = _ShrinkageBootstrapContext(shrinkage, grid, spec)
+            shrink_ctx = _ShrinkageBootstrapContext(shrinkage, grid, spec, indicator)
             data_booked = shrink_ctx.with_positions(data_booked)
         else:
             logger.warning(
@@ -345,6 +367,7 @@ def calculate_bootstrap_intervals(
             repesca_production=repesca_production,
             rep_ctx=rep_ctx,
             shrink_ctx=shrink_ctx,
+            indicator=indicator,
         )
         for seed in seeds
     )
@@ -362,7 +385,7 @@ def calculate_bootstrap_intervals(
     booked_lower = np.nanpercentile(risks_booked, lower_p)
     booked_upper = np.nanpercentile(risks_booked, upper_p)
 
-    if rep_ctx is not None:
+    if rep_ctx is not None and rep_ctx.has_risk_pair:
         risk_basis = "blended_shrunk_booked_plus_ri" if shrink_ctx is not None else "blended_booked_plus_ri"
         risk_lower = np.nanpercentile(risks_blended, lower_p)
         risk_upper = np.nanpercentile(risks_blended, upper_p)

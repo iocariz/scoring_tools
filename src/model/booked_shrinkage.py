@@ -142,6 +142,17 @@ def build_cell_shrinkage(grid, risk_inference: dict, prior_strength: float) -> C
     return CellShrinkage(_model_rates(grid.cell_data, risk_inference, list(grid.variables)), prior_strength)
 
 
+def build_hri_cell_shrinkage(grid, risk_inference: dict, prior_strength: float) -> CellShrinkage | None:
+    """The run's HRI shrinkage over every cell of *grid*.
+
+    ``None`` when shrinkage is off or the run did not train the HRI model pair — the same
+    condition under which :func:`shrink_booked_summary` leaves the booked HRI raw.
+    """
+    if prior_strength <= 0 or grid is None or risk_inference.get("hri_inference") is None:
+        return None
+    return CellShrinkage(_hri_model_rates(grid.cell_data, risk_inference, list(grid.variables)), prior_strength)
+
+
 def shrink_booked_summary(
     booked_summary: pd.DataFrame,
     data_booked: pd.DataFrame,
