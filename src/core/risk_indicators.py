@@ -38,6 +38,27 @@ class RiskIndicator:
     display_label: str
     multiplier_field: str | None = None
     h3_key: str | None = None
+    #: The numerator is only filled for loans with an event: a missing numerator beside a present
+    #: denominator means 'no event' (HRI). When False a missing numerator means the outcome is
+    #: unknown and the loan leaves both sums (the b2 joint-completeness rule).
+    sparse_numerator: bool = False
+
+    def outcome_sums(self, num, den) -> tuple[Any, Any, Any]:
+        """Per-loan (numerator, exposure, has-outcome) arrays ready to be summed.
+
+        A loan without a realised outcome contributes zero to both sums. The single place that
+        knows how each indicator marks 'no outcome'.
+        """
+        import numpy as np
+
+        num = np.asarray(num, dtype=float)
+        den = np.asarray(den, dtype=float)
+        has_outcome = ~np.isnan(den) if self.sparse_numerator else ~np.isnan(num) & ~np.isnan(den)
+        return (
+            np.where(has_outcome, np.nan_to_num(num, nan=0.0), 0.0),
+            np.where(has_outcome, den, 0.0),
+            has_outcome,
+        )
 
     def multiplier(self, settings: Any = None) -> float:
         if self.multiplier_field is None:
@@ -83,6 +104,7 @@ HRI_H6 = RiskIndicator(
     output_col=Columns.HRI_H6,
     display_label="HRI (%)",
     h3_key="hri_h3",
+    sparse_numerator=True,
 )
 HRI_H3 = RiskIndicator(
     key="hri_h3",
@@ -90,6 +112,7 @@ HRI_H3 = RiskIndicator(
     den_col=Columns.H_DEN_H3,
     output_col=Columns.HRI_H3,
     display_label="HRI H3 (%)",
+    sparse_numerator=True,
 )
 
 RISK_INDICATORS: dict[str, RiskIndicator] = {i.key: i for i in (B2_H6, B2_H3, HRI_H6, HRI_H3)}

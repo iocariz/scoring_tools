@@ -24,6 +24,7 @@ from src.analysis.bootstrap import calculate_bootstrap_intervals
 from src.analysis.mr_pipeline import process_mr_period
 from src.core.config import OutputPaths, PreprocessingSettings
 from src.core.constants import Columns, RejectReason, StatusName
+from src.core.risk_indicators import HRI_H6, hri_available
 from src.core.utils import calculate_annual_coef, effective_months
 from src.data.preprocess_improved import filter_by_date
 from src.optimize.cutoff_summary import (
@@ -83,6 +84,32 @@ def _mirror_mr_artifacts(output: OutputPaths, src_suffix: str, dst_suffix: str) 
                 shutil.copyfile(src, dst)
             except OSError as e:
                 logger.warning(f"MR artifact mirror {src} -> {dst} failed (non-blocking): {e}")
+
+
+def _hri_interval(data_booked: pd.DataFrame, shrinkage: object | None, bootstrap_kwargs: dict) -> dict:
+    """Bootstrap interval of the proposed policy's HRI as ``hri_ci_lower/upper/basis``.
+
+    Empty when the data carries no HRI. A failure here is logged and never stops the segment:
+    the interval decorates a figure, it does not decide anything.
+    """
+    if data_booked.empty or not hri_available(data_booked):
+        return {}  # nothing to resample: no interval, rather than the bootstrap's 0-0 placeholder
+    try:
+        ci = calculate_bootstrap_intervals(
+            data_booked=data_booked,
+            multiplier=HRI_H6.multiplier(),
+            shrinkage=shrinkage,
+            indicator=HRI_H6,
+            **bootstrap_kwargs,
+        )
+    except Exception:
+        logger.warning("HRI confidence interval could not be computed — the HRI is shown without one.", exc_info=True)
+        return {}
+    return {
+        "hri_ci_lower": ci["risk_ci_lower"],
+        "hri_ci_upper": ci["risk_ci_upper"],
+        "hri_ci_basis": ci["risk_ci_basis"],
+    }
 
 
 def _resolve_selection(
@@ -211,7 +238,7 @@ def run_scenario_analysis(
     # winner's curse the fixed-mask CI cannot see. Diagnostic — and, when
     # selection_risk_basis="ci_upper" (Phase C), the source of the
     # per-candidate CI the noise-margin selection rule consumes.
-    from src.model.booked_shrinkage import build_cell_shrinkage
+    from src.model.booked_shrinkage import build_cell_shrinkage, build_hri_cell_shrinkage
     from src.pipeline.cutoff_optimization import _booked_shrinkage_strength
 
     shrinkage = build_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True))
@@ -321,22 +348,37 @@ def run_scenario_analysis(
         passes = spec.classify(data_summary_desagregado)
         repesca_production = data_summary_desagregado.loc[passes, "oa_amt_h0_rep"].sum()
 
+    bootstrap_kwargs = {
+        "cut_map": cut_map,
+        "variables": settings.variables,
+        "n_bootstraps": settings.n_bootstraps,
+        "inv_var1": inv_var1,
+        "annual_coef": annual_coef_main,
+        "repesca_production": repesca_production,
+        "mask": selected_mask,
+        "grid": grid,
+        "rejected_loans": rejected_loans_main,
+        "rep_cells": data_summary_desagregado,
+    }
     ci_data = calculate_bootstrap_intervals(
         data_booked=data_booked,
-        cut_map=cut_map,
-        variables=settings.variables,
         multiplier=settings.multiplier,
-        n_bootstraps=settings.n_bootstraps,
-        inv_var1=inv_var1,
-        annual_coef=annual_coef_main,
-        repesca_production=repesca_production,
-        mask=selected_mask,
-        grid=grid,
-        rejected_loans=rejected_loans_main,
-        rep_cells=data_summary_desagregado,
         shrinkage=shrinkage,
+        **bootstrap_kwargs,
     )
     logger.debug(f"[{segment}] Scenario {scenario_name} CI: {ci_data}")
+    # The same policy's HRI, on the HRI headline's own basis (shrunk and blended with the modelled
+    # HRI of the rejected demand only when this run trained the HRI model pair).
+    hri_ci = _hri_interval(
+        data_booked,
+        build_hri_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True)),
+        bootstrap_kwargs,
+    )
+    if hri_ci:
+        logger.info(
+            f"[{segment}] Scenario {scenario_name} HRI CI: [{hri_ci['hri_ci_lower']:.4f}, "
+            f"{hri_ci['hri_ci_upper']:.4f}]% ({hri_ci['hri_ci_basis']})"
+        )
 
     summary_table = visualizer.get_summary_table()
 
@@ -469,6 +511,15 @@ def run_scenario_analysis(
             summary_table.loc[mask_opt, "risk_ci_basis"] = ci_data.get("risk_ci_basis", "booked_realized")
             summary_table.loc[mask_opt, "risk_booked_ci_lower"] = ci_data.get("risk_booked_ci_lower", np.nan)
             summary_table.loc[mask_opt, "risk_booked_ci_upper"] = ci_data.get("risk_booked_ci_upper", np.nan)
+
+    # HRI interval: columns exist only when the run carries HRI (b2-only tables keep their layout).
+    if hri_ci:
+        mask_opt = summary_table["Metric"] == "Optimum selected"
+        summary_table["hri_ci_lower"] = np.nan
+        summary_table["hri_ci_upper"] = np.nan
+        summary_table["hri_ci_basis"] = None
+        for column, value in hri_ci.items():
+            summary_table.loc[mask_opt, column] = value
 
     # Selection-aware uncertainty columns (audit #28 Phase B; NaN off the MILP path)
     summary_table["risk_ci_sel_lower"] = np.nan
