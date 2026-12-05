@@ -16,6 +16,7 @@ from tqdm import tqdm
 
 from src.core.config import OutputPaths
 from src.core.utils import resolve_modelling_supersegment
+from src.model.persistence import has_hri_pair
 from src.pipeline.batch_config import (
     _inject_learned_bin_edges,
     _topological_sort_segments,
@@ -167,6 +168,41 @@ def run_segment_pipeline(
         _safe_remove_sink(sink_id)
 
 
+def supersegment_needs_hri_pair(
+    supersegment_name: str, segments: dict[str, dict[str, Any]], base_config: dict[str, Any]
+) -> bool:
+    """Does any member segment of this modelling supersegment optimise HRI?
+
+    The supersegment is trained on the base configuration, so a member that sets
+    ``risk_indicator = "hri_h6"`` in ``segments.toml`` would otherwise find no HRI pair to reuse.
+    """
+    default = base_config.get("risk_indicator", "b2_ever_h6")
+    return any(
+        segment_config.get("risk_indicator", default) == "hri_h6"
+        for segment_config in segments.values()
+        if resolve_modelling_supersegment(segment_config) == supersegment_name
+    )
+
+
+def reusable_supersegment_model(output_base: str | Path, supersegment_name: str, needs_hri_pair: bool) -> str | None:
+    """Newest saved model of the supersegment for ``--reuse-models``, or ``None`` to train.
+
+    A model without the HRI pair is not reusable when a member optimises HRI: training again
+    here is better than every member failing later.
+    """
+    models_dir = Path(output_base) / f"_supersegment_{supersegment_name}" / "models"
+    model_dirs = sorted(models_dir.glob("model_*"), reverse=True) if models_dir.exists() else []
+    if not model_dirs:
+        return None
+    if needs_hri_pair and not has_hri_pair(model_dirs[0]):
+        logger.warning(
+            f"Supersegment {supersegment_name}: the saved model {model_dirs[0].name} has no HRI model pair "
+            "and a member segment optimises HRI — training a new model instead of reusing it."
+        )
+        return None
+    return str(model_dirs[0])
+
+
 def run_supersegment_training(
     supersegment_name: str,
     supersegment_config: dict[str, Any],
@@ -178,6 +214,7 @@ def run_supersegment_training(
     global_bin_edges: dict[str, list[float]] | None = None,
     run_id: str | None = None,
     run_ts_iso: str | None = None,
+    train_hri_pair: bool = False,
 ) -> str | None:
     """
     Train a model on combined supersegment data (multiple segment_filters).
@@ -255,6 +292,7 @@ def run_supersegment_training(
             output=supersegment_output,
             run_id=run_id,
             run_ts_iso=run_ts_iso,
+            train_hri_pair=train_hri_pair,
         )
 
         if result is None or result is False:
@@ -350,16 +388,15 @@ def run_segments_sequential(
             for ss_name in ss_progress:
                 ss_progress.set_postfix_str(ss_name)
 
+                needs_hri_pair = supersegment_needs_hri_pair(ss_name, segments, base_config)
+
                 # Check for existing model if reuse_models is enabled
                 if reuse_models:
-                    ss_output_dir = Path(output_base) / f"_supersegment_{ss_name}" / "models"
-                    if ss_output_dir.exists():
-                        model_dirs = sorted(ss_output_dir.glob("model_*"), reverse=True)
-                        if model_dirs:
-                            model_path = str(model_dirs[0])
-                            logger.info(f"Reusing existing supersegment model: {model_path}")
-                            supersegment_models[ss_name] = model_path
-                            continue
+                    model_path = reusable_supersegment_model(output_base, ss_name, needs_hri_pair)
+                    if model_path:
+                        logger.info(f"Reusing existing supersegment model: {model_path}")
+                        supersegment_models[ss_name] = model_path
+                        continue
 
                 # Train new model
                 logger.info(f"Training supersegment model: {ss_name}")
@@ -374,6 +411,7 @@ def run_segments_sequential(
                     global_bin_edges=global_bin_edges,
                     run_id=run_id,
                     run_ts_iso=run_ts_iso,
+                    train_hri_pair=needs_hri_pair,
                 )
 
                 if model_path:
@@ -594,16 +632,15 @@ def run_segments_parallel(
             for ss_name in ss_progress:
                 ss_progress.set_postfix_str(ss_name)
 
+                needs_hri_pair = supersegment_needs_hri_pair(ss_name, segments, base_config)
+
                 # Check for existing model if reuse_models is enabled
                 if reuse_models:
-                    ss_output_dir = Path(output_base) / f"_supersegment_{ss_name}" / "models"
-                    if ss_output_dir.exists():
-                        model_dirs = sorted(ss_output_dir.glob("model_*"), reverse=True)
-                        if model_dirs:
-                            model_path = str(model_dirs[0])
-                            logger.info(f"Reusing existing supersegment model: {model_path}")
-                            supersegment_models[ss_name] = model_path
-                            continue
+                    model_path = reusable_supersegment_model(output_base, ss_name, needs_hri_pair)
+                    if model_path:
+                        logger.info(f"Reusing existing supersegment model: {model_path}")
+                        supersegment_models[ss_name] = model_path
+                        continue
 
                 logger.info(f"Training supersegment model: {ss_name}")
                 model_path = run_supersegment_training(
@@ -617,6 +654,7 @@ def run_segments_parallel(
                     global_bin_edges=global_bin_edges,
                     run_id=run_id,
                     run_ts_iso=run_ts_iso,
+                    train_hri_pair=needs_hri_pair,
                 )
                 if model_path:
                     supersegment_models[ss_name] = model_path

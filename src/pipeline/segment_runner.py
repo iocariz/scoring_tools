@@ -550,6 +550,7 @@ def run_pipeline(
     resimulate_risk: list[float] | None = None,
     run_id: str | None = None,
     run_ts_iso: str | None = None,
+    train_hri_pair: bool = False,
 ):
     """
     Run the full single-segment scoring pipeline end-to-end.
@@ -719,7 +720,9 @@ def run_pipeline(
 
         # Step 4: Risk inference (model training or loading)
         try:
-            risk_inference, reg_todu_amt_pile = run_inference_phase(data_clean, settings, model_path, output=output)
+            risk_inference, reg_todu_amt_pile = run_inference_phase(
+                data_clean, settings, model_path, output=output, train_hri_pair=train_hri_pair
+            )
         except Exception as e:
             raise InferencePhaseError(f"[{segment}] Inference phase failed") from e
 
