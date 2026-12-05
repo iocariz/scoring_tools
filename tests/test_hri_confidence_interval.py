@@ -62,14 +62,28 @@ class TestIndicator:
         # Reading a missing numerator as a missing outcome would keep only the loans with an event (90%).
         assert ci["risk_ci_upper"] < 10
 
-    def test_default_indicator_is_b2_and_unchanged(self):
-        loans = _loans()
-        grid, mask = _grid_and_mask(loans)
-        kwargs = {"mask": mask, "grid": grid, "variables": VARIABLES, "n_bootstraps": 50}
+    def test_b2_replicate_matches_the_joint_completeness_rule(self):
+        """The b2 worker, replicate by replicate, against the rule written out by hand: a loan
+        with either side of the pair missing leaves both sums."""
+        from src.analysis.bootstrap import _bootstrap_worker
 
-        assert calculate_bootstrap_intervals(loans, **kwargs) == calculate_bootstrap_intervals(
-            loans, **kwargs, indicator=B2_H6
-        )
+        loans = _loans()
+        loans.loc[loans.index[::7], "todu_30ever_h6"] = np.nan
+        loans.loc[loans.index[3::11], "todu_amt_pile_h6"] = np.nan
+        grid, mask = _grid_and_mask(loans)
+        spec = CutoffSpec.from_mask(mask, grid)
+
+        for seed in (1, 2, 3):
+            sample = loans.sample(frac=1.0, replace=True, random_state=seed)
+            kept = sample[spec.classify(sample)]
+            complete = kept["todu_30ever_h6"].notna() & kept["todu_amt_pile_h6"].notna()
+            expected = 7 * kept.loc[complete, "todu_30ever_h6"].sum() / kept.loc[complete, "todu_amt_pile_h6"].sum()
+
+            production, blended, booked = _bootstrap_worker(loans, spec, 7, random_state=seed)
+
+            assert booked == pytest.approx(expected, abs=1e-6)
+            assert production == pytest.approx(kept["oa_amt_h0"].sum())
+            assert np.isnan(blended)
 
     def test_missing_columns_are_an_error(self):
         loans = _loans().drop(columns=["h_num_h6", "h_den_h6"])
@@ -200,6 +214,11 @@ class TestScenarioWiring:
         assert set(ci) == {"hri_ci_lower", "hri_ci_upper", "hri_ci_basis"}
         assert ci["hri_ci_lower"] < _accepted_hri(loans) < ci["hri_ci_upper"]
 
+    def test_no_interval_without_loans(self):
+        from src.pipeline.scenarios import _hri_interval
+
+        assert _hri_interval(_loans().iloc[:0], shrinkage=None, bootstrap_kwargs={}) == {}
+
     def test_a_failure_does_not_stop_the_segment(self, monkeypatch):
         from src.pipeline import scenarios
 
@@ -240,6 +259,45 @@ class TestConsolidation:
 
         assert np.isnan(agg["optimum"]["hri_ci_lower"])
         assert np.isnan(agg["optimum"]["hri_ci_upper"])
+
+    def test_no_band_when_a_segment_with_hri_exposure_has_no_interval(self):
+        from src.report.consolidation import aggregate_metrics
+
+        agg = aggregate_metrics(
+            [self._metrics(1.0, 100.0, 0.8, 1.2), self._metrics(6.0, 300.0, None, None)], multiplier=7
+        )
+
+        assert np.isnan(agg["optimum"]["hri_ci_lower"])
+
+    def test_a_segment_without_hri_does_not_remove_the_band(self):
+        from src.report.consolidation import aggregate_metrics
+
+        agg = aggregate_metrics(
+            [self._metrics(1.0, 100.0, 0.8, 1.2), self._metrics(0.0, 0.0, None, None)], multiplier=7
+        )
+
+        assert agg["optimum"]["hri_ci_lower"] == pytest.approx(0.8)
+        assert agg["optimum"]["hri_ci_upper"] == pytest.approx(1.2)
+
+    def test_interval_is_read_from_the_summary_table(self):
+        from src.report import consolidation
+
+        table = pd.DataFrame(
+            {
+                "Metric": ["Actual", "Swap-in", "Swap-out", "Optimum selected"],
+                "Risk (%)": [2.0, 2.1, 3.3, 1.1],
+                "Production (€)": [100.0, 5.0, 40.0, 65.0],
+                "todu_30ever_h6": [2.0, 0.1, 1.3, 0.8],
+                "todu_amt_pile_h6": [700.0, 35.0, 280.0, 455.0],
+                "h_num_h6": [1.6, 0.1, 1.0, 0.6],
+                "h_den_h6": [100.0, 5.0, 40.0, 65.0],
+                "hri_ci_lower": [np.nan, np.nan, np.nan, 0.7],
+                "hri_ci_upper": [np.nan, np.nan, np.nan, 1.2],
+            }
+        )
+        metrics = consolidation.extract_metrics_from_table(table)
+
+        assert (metrics["optimum"]["hri_ci_lower"], metrics["optimum"]["hri_ci_upper"]) == (0.7, 1.2)
 
     def test_exported_only_with_hri(self):
         from src.report.consolidation import ConsolidatedMetrics

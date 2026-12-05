@@ -92,8 +92,8 @@ def _hri_interval(data_booked: pd.DataFrame, shrinkage: object | None, bootstrap
     Empty when the data carries no HRI. A failure here is logged and never stops the segment:
     the interval decorates a figure, it does not decide anything.
     """
-    if not hri_available(data_booked):
-        return {}
+    if data_booked.empty or not hri_available(data_booked):
+        return {}  # nothing to resample: no interval, rather than the bootstrap's 0-0 placeholder
     try:
         ci = calculate_bootstrap_intervals(
             data_booked=data_booked,

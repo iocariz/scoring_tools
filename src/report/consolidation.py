@@ -1134,10 +1134,13 @@ def _combined_hri_ci(segments: list[dict], agg_num: float, agg_den: float) -> tu
     """HRI interval of a group from its segments' intervals (same rule as the b2 one: independent
     segments, standard errors weighted by each segment's share of the HRI exposure).
 
-    NaN when no segment carries an interval; a segment without one adds no width.
+    NaN when no segment carries an interval, and also when a segment with HRI exposure lacks one:
+    its exposure is in the group's point, so a band built from the others would look tighter than
+    the evidence (missing evidence is never shown as a pass).
     """
     with_ci = [s for s in segments if pd.notna(s.get("hri_lower")) and pd.notna(s.get("hri_upper"))]
-    if not with_ci or not agg_den or pd.isna(agg_den):
+    uncovered = any(s.get("hri_den", 0) > 0 for s in segments if s not in with_ci)
+    if not with_ci or uncovered or not agg_den or pd.isna(agg_den):
         return float("nan"), float("nan")
     z_95 = 1.96
     variance = sum(
