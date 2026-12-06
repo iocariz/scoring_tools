@@ -85,7 +85,7 @@ bin_edges.income_bin = [-inf, 2000.0, inf]
 
 [segments.direct-known-no_premium-ab]
 segment_filter = "direct/pl/known/nopremium/a-b"
-optimum_risk = 1.1
+optimum_risk = 1.2  # CHANGED 2026-12-06 (was 1.1): 1.1 is unreachable under the floor inherited from cd (minimum 1.17)
 risk_step = 0.1
 reporting_supersegment = "direct-pl-known-no-premium"
 modelling_supersegment = "direct"
@@ -95,7 +95,7 @@ cutoff_floor_segment = "direct-known-no_premium-cd"  # Must accept at least what
 
 [segments.direct-known-no_premium-cd]
 segment_filter = "direct/pl/known/nopremium/c-d"
-optimum_risk = 1.4
+optimum_risk = 1.3  # CHANGED 2026-12-06 (was 1.4): drops the cells behind the out-of-time jump (MR 1.77% -> 1.53%)
 risk_step = 0.1
 reporting_supersegment = "direct-pl-known-no-premium"
 modelling_supersegment = "direct"
