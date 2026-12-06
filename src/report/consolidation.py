@@ -4789,8 +4789,13 @@ def _ci_margin_unmet_segments(output_base, segments: dict, suffix: str) -> list[
     return out
 
 
-def _collect_frontier_specs(output_base: Path, segments: dict, suffix: str) -> tuple[list[dict], int, int]:
+def _collect_frontier_specs(
+    output_base: Path, segments: dict, suffix: str, consolidated_df: pd.DataFrame | None = None
+) -> tuple[list[dict], int, int]:
     """Per-segment efficient-frontier data for the How-We-Got-Here panels.
+
+    With *consolidated_df*, each spec also carries today's portfolio (``actual_risk`` /
+    ``actual_production``) so the panel shows where the segment is, not only where it goes.
 
     Returns (specs, total_score_cells, total_frontier_points); every read is
     best-effort so a missing artifact drops one panel, never the sheet.
@@ -4798,6 +4803,7 @@ def _collect_frontier_specs(output_base: Path, segments: dict, suffix: str) -> t
     specs: list[dict] = []
     n_cells = 0
     n_frontier = 0
+    today = _todays_points(consolidated_df)
     for seg in segments:
         data_dir = Path(output_base) / seg / "data"
         try:
@@ -4833,9 +4839,63 @@ def _collect_frontier_specs(output_base: Path, segments: dict, suffix: str) -> t
                 "chosen_risk": chosen_risk,
                 "chosen_production": chosen_prod,
                 "target": target,
+                **today.get(seg, {}),
             }
         )
     return specs, n_cells, n_frontier
+
+
+def _segment_main_rows(consolidated_df: pd.DataFrame | None) -> pd.DataFrame:
+    """Main-period base rows of the individual segments, or an empty frame when they cannot be told."""
+    if consolidated_df is None or "segments" not in consolidated_df.columns:
+        return pd.DataFrame()
+    return _detail_segment_rows(consolidated_df, "main")
+
+
+def _todays_points(consolidated_df: pd.DataFrame | None) -> dict[str, dict]:
+    """Today's risk and production of each segment, keyed by segment name."""
+    return {
+        str(row["segments"]).strip(): {
+            "actual_risk": row.get("actual_risk_pct"),
+            "actual_production": row.get("actual_production"),
+        }
+        for _, row in _segment_main_rows(consolidated_df).iterrows()
+    }
+
+
+def _segment_bridge_rows(consolidated_df: pd.DataFrame | None) -> list[dict]:
+    """Production removed and added by each segment, for the per-segment bridge."""
+    return [
+        {
+            "name": str(row["segments"]).strip(),
+            "actual": row.get("actual_production"),
+            "swap_out": row.get("swap_out_production"),
+            "swap_in": row.get("swap_in_production"),
+        }
+        for _, row in _segment_main_rows(consolidated_df).iterrows()
+    ]
+
+
+# What each out-of-time verdict means to a reader who has not seen the backtest: (singular, plural).
+_BACKTEST_FLAG_WORDS = {
+    "OK": ("segment holds (realised risk within sampling noise of the in-sample one)",
+           "segments hold (realised risk within sampling noise of the in-sample one)"),
+    "BELOW": ("comes in below what was promised", "come in below what was promised"),
+    "INCONCLUSIVE": ("has too few defaults to tell", "have too few defaults to tell"),
+    "DRIFT": ("runs above what was promised", "run above what was promised"),
+    "FAILED": ("could not be checked", "could not be checked"),
+}  # fmt: skip
+
+
+def _backtest_flags_in_words(bt: pd.DataFrame | None) -> str:
+    """The out-of-time verdicts as a sentence fragment; an unknown flag is shown as it is."""
+    if bt is None or bt.empty or "drift_flag" not in bt.columns:
+        return "see the Out-of-time Validation sheet"
+    parts = []
+    for flag, n in bt["drift_flag"].astype(str).value_counts().items():
+        words = _BACKTEST_FLAG_WORDS.get(flag)
+        parts.append(f"{int(n)} {words[0] if n == 1 else words[1]}" if words else f"{int(n)} {flag}")
+    return ", ".join(parts)
 
 
 def _add_sheet_image(ws, png_path: Path, anchor_row: int, display_width: int = 940) -> int:
@@ -4887,7 +4947,14 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
     demand_str = (
         f"€{tr_main['total_demand']:,.0f}" if tr_main is not None and pd.notna(tr_main.get("total_demand")) else "n/a"
     )
-    specs, n_cells, n_frontier = _collect_frontier_specs(output_base, segments, suffix)
+    specs, n_cells, n_frontier = _collect_frontier_specs(output_base, segments, suffix, consolidated_df)
+    bridge_rows = _segment_bridge_rows(consolidated_df)
+    n_kept = sum(1 for r in bridge_rows if r["swap_out"] == 0 and r["swap_in"] == 0)
+    kept_str = (
+        f" {n_kept} segment{' keeps' if n_kept == 1 else 's keep'} today's policy (not optimised, or nothing to change)."
+        if n_kept
+        else ""
+    )
     targets = sorted({s["target"] for s in specs if s.get("target") is not None})
     if len(targets) > 1:
         target_str = f"{targets[0]:.2g}%–{targets[-1]:.2g}% per segment"
@@ -4895,12 +4962,7 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
         target_str = f"{targets[0]:.2g}%"
     else:
         target_str = "per-segment risk budgets"
-    bt = _read_backtest_consolidated(output_base, suffix)
-    if bt is not None and not bt.empty and "drift_flag" in bt.columns:
-        counts = bt["drift_flag"].value_counts()
-        flags_str = ", ".join(f"{int(v)} {k}" for k, v in counts.items())
-    else:
-        flags_str = "see Out-of-time Validation"
+    flags_str = _backtest_flags_in_words(_read_backtest_consolidated(output_base, suffix))
 
     steps = [
         (
@@ -4922,19 +4984,20 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
         ),
         (
             "Evaluate every sensible cutoff policy",
-            f"The optimizer scores {n_frontier:,} candidate accept/reject policies — only monotone ones "
-            "(a better score is never rejected while a worse one is accepted) — and keeps the efficient "
-            "frontier: for each level of risk, the maximum attainable production.",
+            "The optimizer searches the accept/reject policies that respect the score order (a better score "
+            "is never rejected while a worse one is accepted) and keeps the efficient frontier: for each level "
+            f"of risk, the most production attainable — {n_frontier:,} policies across the optimised segments.",
         ),
         (
             "Choose the point on the frontier",
             f"Per segment we take the highest-production policy whose portfolio risk stays within the risk "
-            f"budget ({target_str}). The exact accepted cells are shown in the Cutoff Grids sheet.",
+            f"budget ({target_str}).{kept_str} The exact accepted cells are shown in the Cutoff Grids sheet.",
         ),
         (
-            "Prove it holds up",
-            f"The frozen cutoffs are re-applied to newer, held-out loans and realized risk is compared to "
-            f"the promise: {flags_str} (Out-of-time Validation sheet, with confidence intervals).",
+            "Check it on newer loans",
+            "The chosen cutoffs are applied unchanged to newer loans that took no part in the choice, and "
+            f"their realised risk is compared with what was expected: {flags_str}. Figures and confidence "
+            "intervals by segment are on the Out-of-time Validation sheet.",
         ),
     ]
     row = 5
@@ -4983,6 +5046,30 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
     else:
         row = _kv(ws, row, "Bridge chart", "not available for this run (missing TOTAL row or renderer)")
 
+    # ---- the same bridge by segment (skipped when the run has no per-segment rows) ----
+    segment_png = None
+    if bridge_rows:
+        try:
+            from src.report.consolidation_charts import render_segment_bridge
+
+            segment_png = render_segment_bridge(bridge_rows, charts_dir / f"segment_bridge{suffix}.png")
+        except Exception:
+            logger.warning("How We Got Here: per-segment bridge rendering failed", exc_info=True)
+    if segment_png is not None:
+        row = _section_title(
+            ws, row + 1, "  Where the change comes from — production removed and added by segment", ncols=12
+        )
+        row += _add_sheet_image(ws, segment_png, row + 1)
+        cap = ws.cell(row=row, column=2)
+        cap.value = (
+            "Reading: one line per segment, the largest reduction on top. Red = production the segment stops "
+            "writing, green = production it newly approves; the bold figure is the net change and its share of "
+            "the segment's production today. The lines add up to the total bridge above."
+        )
+        cap.font = _FONT_SUBTITLE
+        ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=12)
+        row += 2
+
     # ---- per-segment frontiers ----
     row = _section_title(ws, row + 1, "  Why these cutoffs — each segment's risk/production trade-off", ncols=12)
     frontier_png = None
@@ -4998,10 +5085,11 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
         cap = ws.cell(row=row, column=2)
         cap.value = (
             "Each curve is the segment's efficient frontier: every point is a complete cutoff policy, and "
-            "nothing above the curve is achievable. The dashed line is the risk budget; the star is the "
-            "chosen policy — the most production available without crossing it. The curve and the star are "
-            "on the optimizer's grid basis; the production figures elsewhere in this workbook are reconciled "
-            "to the loan-level audit and can sit a few percent away from the star."
+            "nothing above the curve is achievable. The dashed line is the risk budget; the circle is today's "
+            "portfolio and the star the proposed policy — the most production available without crossing the "
+            "budget. A circle below the curve means the same risk could carry more production than today. Each "
+            "panel is zoomed on that region, not on the whole curve; segments kept as today have no panel. The curve and the star are on the optimizer's grid basis; the production figures "
+            "elsewhere in this workbook are reconciled to the loan-level audit and can sit a few percent away."
         )
         cap.font = _FONT_SUBTITLE
         ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=12)
