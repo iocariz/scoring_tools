@@ -132,3 +132,46 @@ class TestBatchSummary:
 
         assert "seg-1" in out and "100.0" in out and "80.0" in out and "-20.0%" in out
         assert "FAILED" in out and "1 of 2 segments failed" in out
+
+
+class TestReviewFindings:
+    def test_segment_name_with_brackets_is_printed_literally(self):
+        from src.pipeline.batch_summary import print_batch_summary
+
+        console = Console(file=io.StringIO(), force_terminal=False, width=140)
+        print_batch_summary({"[/x] cd": False, "[ab]": True}, None, console=console)
+        out = console.file.getvalue()
+
+        assert "[/x] cd" in out and "[ab]" in out
+
+    def test_lowercase_config_level_is_accepted(self, monkeypatch):
+        monkeypatch.delenv(console_mod.CONSOLE_LEVEL_ENV, raising=False)
+
+        assert console_mod.console_level("info") == "INFO"
+
+    def test_a_bad_level_keeps_the_previous_console_sink(self, monkeypatch):
+        monkeypatch.delenv(console_mod.CONSOLE_LEVEL_ENV, raising=False)
+        console_mod.configure_console("INFO")
+        before = console_mod._sink_id
+
+        with pytest.raises(ValueError):
+            console_mod.configure_console("NOT_A_LEVEL")
+
+        assert console_mod._sink_id == before
+        logger.remove(before)  # still installed: removing it does not raise
+        console_mod._sink_id = None
+
+    def test_quiet_is_undone_when_the_batch_returns(self, monkeypatch):
+        monkeypatch.delenv(console_mod.CONSOLE_LEVEL_ENV, raising=False)
+
+        with console_mod.quiet_console(True):
+            assert console_mod.console_level("INFO") == "WARNING"
+
+        assert console_mod.console_level("INFO") == "INFO"
+
+    def test_consolidated_without_the_expected_columns_gives_statuses_not_a_crash(self):
+        from src.pipeline.batch_summary import summary_rows
+
+        rows = summary_rows({"seg-1": True}, pd.DataFrame({"group": ["TOTAL"]}))
+
+        assert [(r.segment, r.ok, r.actual_production) for r in rows] == [("seg-1", True, None)]

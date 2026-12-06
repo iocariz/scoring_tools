@@ -29,7 +29,7 @@ from pathlib import Path
 from loguru import logger
 
 from src.core.config import OutputPaths
-from src.core.console import configure_console, set_quiet
+from src.core.console import configure_console, quiet_console
 from src.core.utils import resolve_modelling_supersegment, resolve_reporting_supersegment
 from src.data.bin_learning import learn_global_bin_edges, learn_supersegment_bin_edges
 from src.data.data_manager import load_configured_data
@@ -403,7 +403,12 @@ def main():
     args = parser.parse_args()
 
     # Console: warnings and errors only unless --verbose; the log files always keep everything.
-    set_quiet(not args.verbose)
+    with quiet_console(not args.verbose):
+        return _run_batch(args)
+
+
+def _run_batch(args: argparse.Namespace) -> int:
+    """Everything after argument parsing; returns the process exit code."""
     configure_console(DEFAULT_CONSOLE_LEVEL)
 
     # Setup global log file if requested

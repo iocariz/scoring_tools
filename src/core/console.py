@@ -9,6 +9,8 @@ environment variable, so that worker processes inherit the choice.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from loguru import logger
 from rich.console import Console
@@ -33,18 +35,31 @@ def get_console() -> Console:
 
 def console_level(configured: str) -> str:
     """The level the console shows: the configured one, or the batch override if that is stricter."""
-    override = os.environ.get(CONSOLE_LEVEL_ENV)
+    configured = configured.upper()
+    override = os.environ.get(CONSOLE_LEVEL_ENV, "").upper()
     if not override:
         return configured
-    return max(configured, override, key=lambda name: logger.level(name.upper()).no)
+    return max(configured, override, key=lambda name: logger.level(name).no)
 
 
-def set_quiet(quiet: bool) -> None:
-    """Batch default: only warnings and errors on the console. ``--verbose`` lifts it."""
+@contextmanager
+def quiet_console(quiet: bool) -> Iterator[None]:
+    """Batch default: only warnings and errors on the console while the batch runs (``--verbose`` lifts it).
+
+    The variable is restored on exit, so whatever runs next in the same process is not silenced.
+    """
+    previous = os.environ.get(CONSOLE_LEVEL_ENV)
     if quiet:
         os.environ[CONSOLE_LEVEL_ENV] = QUIET_LEVEL
     else:
         os.environ.pop(CONSOLE_LEVEL_ENV, None)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(CONSOLE_LEVEL_ENV, None)
+        else:
+            os.environ[CONSOLE_LEVEL_ENV] = previous
 
 
 def add_console_sink(level: str, console: Console | None = None) -> int:
@@ -75,13 +90,11 @@ def configure_console(configured_level: str) -> None:
     here, so file sinks added by callers (``--log-file``, per-segment logs) are never stripped.
     """
     global _sink_id
-    try:
-        logger.remove(0)
-    except ValueError:
-        pass
-    if _sink_id is not None:
-        try:
-            logger.remove(_sink_id)
-        except ValueError:
-            pass
-    _sink_id = add_console_sink(console_level(configured_level))
+    new_sink = add_console_sink(console_level(configured_level))  # first: a bad level must not leave the run mute
+    for old_sink in (0, _sink_id):
+        if old_sink is not None:
+            try:
+                logger.remove(old_sink)
+            except ValueError:
+                pass
+    _sink_id = new_sink

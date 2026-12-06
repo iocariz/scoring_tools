@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 from loguru import logger
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from src.core.console import get_console
@@ -49,7 +50,8 @@ def _figures(row: pd.Series) -> dict[str, float]:
 
 def summary_rows(results: dict[str, bool], consolidated: pd.DataFrame | None) -> list[SummaryRow]:
     """One row per segment of *results* (main period, base scenario), then the total."""
-    if consolidated is None or consolidated.empty:
+    needed = {"group", "period", "scenario", "n_segments", "segments"}
+    if consolidated is None or consolidated.empty or not needed <= set(consolidated.columns):
         return [SummaryRow(segment, ok) for segment, ok in results.items()]
     base = consolidated[(consolidated["period"] == "main") & (consolidated["scenario"] == "base")]
     single = base[(base["n_segments"] == 1) & ~base["group"].astype(str).str.startswith("supersegment_")]
@@ -87,7 +89,7 @@ def summary_table(rows: list[SummaryRow]) -> Table:
     for row in rows:
         status = "" if row.ok is None else ("[green]OK[/green]" if row.ok else "[bold red]FAILED[/bold red]")
         table.add_row(
-            row.segment,
+            escape(row.segment),
             status,
             _meur(row.actual_production),
             _meur(row.optimum_production),
@@ -108,7 +110,9 @@ def print_batch_summary(
     console.print(summary_table(summary_rows(results, consolidated)))
     failed = [segment for segment, ok in results.items() if not ok]
     if failed:
-        console.print(f"[bold red]{len(failed)} of {len(results)} segments failed:[/bold red] {', '.join(failed)}")
+        console.print(
+            f"[bold red]{len(failed)} of {len(results)} segments failed:[/bold red] {escape(', '.join(failed))}"
+        )
     else:
         console.print(f"[green]All {len(results)} segments completed.[/green]")
     if consolidated is None:
