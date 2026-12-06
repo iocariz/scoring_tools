@@ -655,7 +655,7 @@ def save_audit_tables(
 
     # Log summary for main period
     summary_main = generate_audit_summary(audit_main)
-    logger.info(f"Main period audit summary:\n{summary_main.to_string()}")
+    logger.debug(f"Main period audit summary:\n{summary_main.to_string()}")
 
     # Generate audit for MR period
     if audit_mr is None:
@@ -682,7 +682,7 @@ def save_audit_tables(
 
     # Log summary for MR period
     summary_mr = generate_audit_summary(audit_mr)
-    logger.info(f"MR period audit summary:\n{summary_mr.to_string()}")
+    logger.debug(f"MR period audit summary:\n{summary_mr.to_string()}")
 
     return results
 
