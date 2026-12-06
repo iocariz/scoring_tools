@@ -5,7 +5,6 @@ This module provides robust preprocessing functions with improved error handling
 performance optimizations, and comprehensive logging.
 """
 
-import sys
 import time
 from typing import TYPE_CHECKING
 
@@ -714,33 +713,11 @@ def update_status_and_reject_reason(data: pd.DataFrame, score_measures: list[str
     return result
 
 
-_pipeline_stdout_sink_id: int | None = None
-
-
 def _configure_pipeline_logging(log_level: str) -> None:
-    """Replace the default stderr handler with a stdout handler at the given level.
+    """Point the console at the run's level (see :mod:`src.core.console`); file sinks are untouched."""
+    from src.core.console import configure_console
 
-    Only removes the default sink (id=0) on first call, then tracks and
-    replaces its own stdout sink on subsequent calls.  This avoids
-    stripping file sinks added by callers (e.g. ``--log-file`` or
-    per-segment log files).
-    """
-    global _pipeline_stdout_sink_id
-
-    # First call: remove the default stderr sink
-    try:
-        logger.remove(0)
-    except ValueError:
-        pass
-
-    # Subsequent calls: remove the previous stdout sink we added
-    if _pipeline_stdout_sink_id is not None:
-        try:
-            logger.remove(_pipeline_stdout_sink_id)
-        except ValueError:
-            pass
-
-    _pipeline_stdout_sink_id = logger.add(sys.stdout, level=log_level)
+    configure_console(log_level)
 
 
 def _run_data_transformations(df: pd.DataFrame, settings: "PreprocessingSettings") -> pd.DataFrame:

@@ -34,6 +34,7 @@ uv run python run_batch.py --no-backtest         # skip the out-of-time backtest
 uv run python run_batch.py --training-only       # only run DQ + training
 uv run python run_batch.py --allow-dq-warnings   # proceed past non-critical DQ warnings (fail-closed by default)
 uv run python run_batch.py --log-file batch.log  # capture all logs to file
+uv run python run_batch.py --verbose             # INFO on the console too (default: warnings/errors + progress + the final table)
 uv run python run_batch.py --baseline           # baseline mode for all segments
 uv run python run_batch.py --cutoff-ordering-mode bottom_up  # sequential cutoff ordering
 
@@ -299,5 +300,6 @@ Line length: 120. Target: Python 3.12. Rules enabled: E, F, W, I, UP, B, SIM, C4
 - Run Python through `uv run` — the system `python3` is 3.9 and cannot even parse the repo (3.12 syntax).
 - `scripts/build_methodology_doc.py` has no CLI: running it (even with `--help`) regenerates `docs/methodology.docx`.
 - `.gitignore` anchors `/data/` to the repo root on purpose: the unanchored `data/` once hid the `src/data/` package from git *and* ruff. Anchor any new directory pattern that could collide with a package name.
+- Logging: the console is for a person watching the run, the log FILE keeps everything (DEBUG). `run_batch.py` shows only warnings/errors unless `--verbose` (`src/core/console.py`: one rich-formatted sink, plain one-line records when redirected; `SCORING_TOOLS_CONSOLE_LEVEL` carries the choice to worker processes) and ends with a per-segment table (`src/pipeline/batch_summary.py`). A WARNING is ONE line saying what is wrong — per-cell/per-bin rows and whole tables go to DEBUG (`tests/test_log_volume.py`); a nine-segment batch went from 8,944 console lines and 1,624 warnings to ~1,400 and ~320.
 - Extend existing patterns (Pydantic validators, OutputPaths, Expert/default-off toggles, constants.py enums) rather than adding parallel mechanisms.
 - Before declaring a change done: `uv run pytest && uv run ruff check .`.

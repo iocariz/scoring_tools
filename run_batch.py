@@ -29,6 +29,7 @@ from pathlib import Path
 from loguru import logger
 
 from src.core.config import OutputPaths
+from src.core.console import configure_console, quiet_console
 from src.core.utils import resolve_modelling_supersegment, resolve_reporting_supersegment
 from src.data.bin_learning import learn_global_bin_edges, learn_supersegment_bin_edges
 from src.data.data_manager import load_configured_data
@@ -46,6 +47,7 @@ from src.pipeline.batch_config import (
     load_supersegments_config,
     validate_supersegment_edge_consistency,
 )
+from src.pipeline.batch_summary import load_consolidated, print_batch_summary
 from src.report.consolidation import generate_consolidation_report
 
 # Removed in R2 (todo #67): _working_directory context manager.
@@ -55,30 +57,7 @@ from src.report.consolidation import generate_consolidation_report
 # manipulation is no longer needed. Unblocks ThreadPoolExecutor usage.
 
 
-def print_summary(results: dict[str, bool]) -> None:
-    """Print a summary of all segment runs."""
-    print("\n" + "=" * 80)
-    print("BATCH PROCESSING SUMMARY")
-    print("=" * 80)
-
-    successful = [name for name, success in results.items() if success]
-    failed = [name for name, success in results.items() if not success]
-
-    print(f"\nTotal segments: {len(results)}")
-    print(f"Successful: {len(successful)}")
-    print(f"Failed: {len(failed)}")
-
-    if successful:
-        print("\nSuccessful segments:")
-        for name in successful:
-            print(f"  - {name}")
-
-    if failed:
-        print("\nFailed segments:")
-        for name in failed:
-            print(f"  - {name}")
-
-    print("\n" + "=" * 80)
+DEFAULT_CONSOLE_LEVEL = "INFO"  # what --verbose shows; each segment then applies its own config log_level
 
 
 def list_segments(segments_path: str = "segments.toml") -> None:
@@ -338,6 +317,12 @@ def main():
 
     parser.add_argument("--segments", "-s", nargs="+", help="Specific segments to run (default: all)")
     parser.add_argument("--list", "-l", action="store_true", help="List available segments and exit")
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Show INFO messages on the console (default: warnings and errors only; log files always keep everything)",
+    )
     parser.add_argument("--parallel", "-p", action="store_true", help="Run segments in parallel")
     parser.add_argument(
         "--workers", "-w", type=int, default=None, help="Number of parallel workers (default: CPU count)"
@@ -416,6 +401,15 @@ def main():
     )
 
     args = parser.parse_args()
+
+    # Console: warnings and errors only unless --verbose; the log files always keep everything.
+    with quiet_console(not args.verbose):
+        return _run_batch(args)
+
+
+def _run_batch(args: argparse.Namespace) -> int:
+    """Everything after argument parsing; returns the process exit code."""
+    configure_console(DEFAULT_CONSOLE_LEVEL)
 
     # Setup global log file if requested
     global_sink_id = None
@@ -647,10 +641,13 @@ def main():
             run_ts_iso=run_ts_iso,
         )
 
-    # Print summary
-    print_summary(results)
-
     _post_run_outputs(args, base_config, segments, all_supersegments, preloaded_data, results)
+
+    # Summary last, so it is what stays on screen: one row per segment with its figures.
+    print_batch_summary(results, load_consolidated(args.output, not_before=run_ts.timestamp()))
+    if args.log_file:
+        print(f"Full log: {args.log_file}")
+    print(f"Per-segment logs: {args.output}/<segment>/logs/")
 
     # Cleanup global log sink
     if global_sink_id is not None:
