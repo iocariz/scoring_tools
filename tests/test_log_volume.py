@@ -109,10 +109,37 @@ class TestZeroRiskDiagnostic:
 
 def test_monotonicity_bridging_is_not_logged_once_per_solve(records):
     """2,634 identical DEBUG lines in one batch: the count never changes between solves of a grid."""
-    import inspect
+    from src.optimize.optimization_utils import CellGrid, _build_monotonicity_constraints
+    from tests.test_optimization_utils import _make_summary_2d
 
-    from src.optimize import optimization_utils
+    summary = _make_summary_2d(3, 3)
+    summary = summary[~((summary["var0"] == 2) & (summary["var1"] == 2))]  # a phantom cell to bridge over
+    grid = CellGrid.from_summary(summary, ["var0", "var1"])
+    records.clear()
 
-    source = inspect.getsource(optimization_utils._build_monotonicity_constraints)
+    _build_monotonicity_constraints(grid, inv_vars=[])
 
-    assert "logger.trace(" in source and "logger.debug(" not in source
+    assert any("bridged" in message for message in _at(records, "TRACE"))
+    assert not any("bridged" in message for message in _at(records, "DEBUG"))
+
+
+class TestZeroRiskDiagnosticWithoutData:
+    def test_missing_outcome_columns_are_named_not_reported_as_no_defaults(self, records):
+        from src.analysis.mr_pipeline import _log_zero_risk_diagnostic
+
+        _log_zero_risk_diagnostic(pd.DataFrame({"efx": [1, 2]}), ["efx"])
+
+        warning = _at(records, "WARNING")[0]
+        assert "zero or undefined" in warning
+        assert "Missing columns: todu_30ever_h6_boo, todu_amt_pile_h6_boo" in warning
+
+
+def test_risk_drift_names_the_worst_bin_with_a_repeated_index(records):
+    from src.analysis.mr_pipeline import _log_risk_drift
+
+    comparison = TestRiskDriftWarning._comparison(3)
+    comparison.index = [0, 0, 0]
+
+    _log_risk_drift(comparison, ["efx", "oct"])
+
+    assert "+50.0%" in _at(records, "WARNING")[0]

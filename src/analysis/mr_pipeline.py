@@ -37,16 +37,19 @@ RISK_DRIFT_THRESHOLD_PCT = 20.0
 
 
 def _log_zero_risk_diagnostic(df: pd.DataFrame, variables: list[str]) -> None:
-    """Why the booked risk of a period is zero: one warning with the totals, the bins at DEBUG.
+    """Why the booked risk of a period is zero or undefined: one warning with the totals, the bins at DEBUG.
 
     A segment without defaults (a small new-customer one) is the usual cause and is correct; it
     used to print one WARNING per grid cell (1,023 lines for one segment in a nine-segment batch).
     """
-    num, den = (df.get(col, pd.Series(dtype=float)) for col in ("todu_30ever_h6_boo", "todu_amt_pile_h6_boo"))
+    columns = ("todu_30ever_h6_boo", "todu_amt_pile_h6_boo")
+    missing = [col for col in columns if col not in df.columns]
+    num, den = (df.get(col, pd.Series(dtype=float)) for col in columns)
+    cause = f" Missing columns: {', '.join(missing)}." if missing else ""
     logger.warning(
-        f"Booked risk is zero over {len(df)} bins: {int((den > 0).sum())} with booked exposure, "
+        f"Booked risk is zero or undefined over {len(df)} bins: {int((den > 0).sum())} with booked exposure, "
         f"{int((num > 0).sum())} with defaults (sum todu_30ever_h6_boo={num.sum():.4f}, "
-        f"todu_amt_pile_h6_boo={den.sum():.4f}). Per-bin values at DEBUG."
+        f"todu_amt_pile_h6_boo={den.sum():.4f}).{cause} Per-bin values at DEBUG."
     )
     for _, row in df.iterrows():
         keys_str = ", ".join(f"{k}={row[k]}" for k in variables)
@@ -71,7 +74,7 @@ def _log_risk_drift(comparison_df: pd.DataFrame, merge_keys: list[str]) -> None:
             f"delta={row['b2_delta_pct']:+.1f}%, source={row['risk_source']}"
         )
 
-    worst = large_dev.loc[large_dev["b2_delta_pct"].abs().idxmax()]
+    worst = large_dev.iloc[int(large_dev["b2_delta_pct"].abs().to_numpy().argmax())]
     logger.warning(
         f"RISK DRIFT: {len(large_dev)} bins show >{RISK_DRIFT_THRESHOLD_PCT:.0f}% deviation between main and MR risk "
         f"(largest: {describe(worst)}). Per-bin values at DEBUG."
