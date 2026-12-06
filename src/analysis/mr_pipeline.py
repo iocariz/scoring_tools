@@ -33,6 +33,53 @@ if TYPE_CHECKING:
     from src.core.config import PreprocessingSettings
 
 
+RISK_DRIFT_THRESHOLD_PCT = 20.0
+
+
+def _log_zero_risk_diagnostic(df: pd.DataFrame, variables: list[str]) -> None:
+    """Why the booked risk of a period is zero: one warning with the totals, the bins at DEBUG.
+
+    A segment without defaults (a small new-customer one) is the usual cause and is correct; it
+    used to print one WARNING per grid cell (1,023 lines for one segment in a nine-segment batch).
+    """
+    num, den = (df.get(col, pd.Series(dtype=float)) for col in ("todu_30ever_h6_boo", "todu_amt_pile_h6_boo"))
+    logger.warning(
+        f"Booked risk is zero over {len(df)} bins: {int((den > 0).sum())} with booked exposure, "
+        f"{int((num > 0).sum())} with defaults (sum todu_30ever_h6_boo={num.sum():.4f}, "
+        f"todu_amt_pile_h6_boo={den.sum():.4f}). Per-bin values at DEBUG."
+    )
+    for _, row in df.iterrows():
+        keys_str = ", ".join(f"{k}={row[k]}" for k in variables)
+        logger.debug(
+            f"  {keys_str}: todu_30ever_h6_boo={row.get('todu_30ever_h6_boo', 'MISSING')}, "
+            f"todu_amt_pile_h6_boo={row.get('todu_amt_pile_h6_boo', 'MISSING')}, "
+            f"passes_cut={row.get('passes_cut', 'MISSING')}"
+        )
+
+
+def _log_risk_drift(comparison_df: pd.DataFrame, merge_keys: list[str]) -> None:
+    """Bins whose MR risk deviates from main: one warning naming the worst, every bin at DEBUG."""
+    deviation = comparison_df["b2_delta_pct"]
+    large_dev = comparison_df.loc[deviation.notna() & (deviation.abs() > RISK_DRIFT_THRESHOLD_PCT)]
+    if large_dev.empty:
+        return
+
+    def describe(row: pd.Series) -> str:
+        keys_str = ", ".join(f"{k}={row[k]}" for k in merge_keys)
+        return (
+            f"{keys_str}: main={row['b2_main']:.4f}, mr={row['b2_mr']:.4f}, "
+            f"delta={row['b2_delta_pct']:+.1f}%, source={row['risk_source']}"
+        )
+
+    worst = large_dev.loc[large_dev["b2_delta_pct"].abs().idxmax()]
+    logger.warning(
+        f"RISK DRIFT: {len(large_dev)} bins show >{RISK_DRIFT_THRESHOLD_PCT:.0f}% deviation between main and MR risk "
+        f"(largest: {describe(worst)}). Per-bin values at DEBUG."
+    )
+    for _, row in large_dev.iterrows():
+        logger.debug(f"  {describe(row)}")
+
+
 def calculate_metrics_from_cuts(
     data_summary_desagregado: pd.DataFrame,
     optimal_solution_df: pd.DataFrame | None,
@@ -125,14 +172,7 @@ def calculate_metrics_from_cuts(
             f"risk={actual_risk}%"
         )
         if actual_risk is None or (isinstance(actual_risk, (int, float)) and abs(actual_risk) < 1e-6):
-            # Log per-bin _boo values to diagnose zero-risk
-            for _, row in df.iterrows():
-                keys_str = ", ".join(f"{k}={row[k]}" for k in variables)
-                logger.warning(
-                    f"  {keys_str}: todu_30ever_h6_boo={row.get('todu_30ever_h6_boo', 'MISSING')}, "
-                    f"todu_amt_pile_h6_boo={row.get('todu_amt_pile_h6_boo', 'MISSING')}, "
-                    f"passes_cut={row.get('passes_cut', 'MISSING')}"
-                )
+            _log_zero_risk_diagnostic(df, variables)
 
         # Pre-reconcile demand basis (booked + rejected, no canceled). The audit
         # reconcile recomputes demand + rejection rates on the through-the-door
@@ -2165,17 +2205,7 @@ def _compute_b2_ever_h6_tmp(
         comparison_df.to_csv(comp_path, index=False)
         logger.info(f"MR risk comparison saved to {comp_path}")
 
-        # Log bins with large deviations
-        has_both = comparison_df["b2_delta_pct"].notna()
-        large_dev = comparison_df.loc[has_both & (comparison_df["b2_delta_pct"].abs() > 20)]
-        if not large_dev.empty:
-            logger.warning(f"RISK DRIFT: {len(large_dev)} bins show >20% deviation between main and MR risk:")
-            for _, row in large_dev.iterrows():
-                keys_str = ", ".join(f"{k}={row[k]}" for k in merge_keys)
-                logger.warning(
-                    f"  {keys_str}: main={row['b2_main']:.4f}, mr={row['b2_mr']:.4f}, "
-                    f"delta={row['b2_delta_pct']:+.1f}%, source={row['risk_source']}"
-                )
+        _log_risk_drift(comparison_df, merge_keys)
 
         mr_source_counts = comparison_df["risk_source"].value_counts().to_dict()
         logger.info(f"Hybrid risk sources: {mr_source_counts}")
@@ -2244,7 +2274,7 @@ def _compute_b2_ever_h6_tmp(
                 f"have no risk estimate. Inferring b2_ever_h6 using the risk model..."
             )
             for bin_combo in missing_bins.itertuples(index=False):
-                logger.warning(f"  model_fallback bin: {bin_combo._asdict()}")
+                logger.debug(f"  model_fallback bin: {bin_combo._asdict()}")
 
             try:
                 best_model_info = risk_inference.get("best_model_info")

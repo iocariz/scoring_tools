@@ -471,7 +471,8 @@ def _build_monotonicity_constraints(
                 constraint_idx += 1
 
     if n_bridged > 0:
-        logger.debug(f"Monotonicity constraints: {n_bridged} pairs bridged across phantom (unobserved) cells.")
+        # TRACE: the constraints are rebuilt on every solve of a frontier, with the same count each time.
+        logger.trace(f"Monotonicity constraints: {n_bridged} pairs bridged across phantom (unobserved) cells.")
 
     if constraint_idx == 0:
         return sparse.csc_matrix((0, grid.n_cells))

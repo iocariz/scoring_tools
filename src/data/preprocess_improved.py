@@ -47,7 +47,9 @@ def log_dataframe_stats(df: pd.DataFrame, name: str) -> None:
     if missing_values > 0:
         missing_per_col = df.isna().sum()
         missing_cols = missing_per_col[missing_per_col > 0]
-        logger.warning(f"{name} columns with missing values:\n{missing_cols}")
+        worst = ", ".join(f"{col} {n / len(df):.0%}" for col, n in missing_cols.nlargest(3).items())
+        logger.warning(f"{name}: {len(missing_cols)} columns with missing values (most: {worst})")
+        logger.debug(f"{name} columns with missing values:\n{missing_cols}")
 
     # Memory usage
     memory_mb = df.memory_usage(deep=True).sum() / 1024**2
@@ -448,11 +450,9 @@ def _apply_binning_from_config(
             raise
 
         # Log bin summary
-        logger.info("=" * 60)
-        logger.info(f"BIN SUMMARY: {bc.output_col} (from {bc.source_col})")
-        logger.info("=" * 60)
         summary = _generate_bin_summary(transformed_data, bin_col=bc.output_col, source_col=bc.source_col)
-        logger.info(f"\n{summary.to_string(index=False)}")
+        logger.info(f"Binned {bc.output_col} (from {bc.source_col}): {len(summary)} bins")
+        logger.debug(f"BIN SUMMARY: {bc.output_col}\n{summary.to_string(index=False)}")
 
         # Honest-warning for quantile bins: they TARGET ~equal counts, but a mass point at a split
         # value + the right-closed cut can skew the realized populations (the value cutpoint is
@@ -549,7 +549,6 @@ def filter_by_date(data: pd.DataFrame, date_field: str, start_date: str, end_dat
         If date_field is missing or date conversion fails
     """
     start_time = time.time()
-    logger.info(f"Filtering data by date range: {start_date} to {end_date}")
 
     validate_dataframe_columns(data, [date_field], "filter_by_date")
 
@@ -558,7 +557,7 @@ def filter_by_date(data: pd.DataFrame, date_field: str, start_date: str, end_dat
 
     # Convert dates if they aren't already datetime
     if not pd.api.types.is_datetime64_any_dtype(result[date_field]):
-        logger.info(f"Converting {date_field} to datetime")
+        logger.debug(f"Converting {date_field} to datetime")
         try:
             result[date_field] = pd.to_datetime(result[date_field], dayfirst=False)
         except (ValueError, TypeError) as e:
@@ -582,26 +581,27 @@ def filter_by_date(data: pd.DataFrame, date_field: str, start_date: str, end_dat
     filtered_record_count = len(filtered_data)
     removed_record_count = original_record_count - filtered_record_count
 
-    if original_record_count > 0:
-        pct_removed = removed_record_count / original_record_count
-        logger.info(f"Date filter removed {removed_record_count:,} records ({pct_removed:.1%} of data)")
-    logger.info(f"Remaining records: {filtered_record_count:,}")
+    pct_removed = removed_record_count / original_record_count if original_record_count > 0 else 0.0
+    logger.info(
+        f"Date filter {start_date} to {end_date}: kept {filtered_record_count:,} of {original_record_count:,} records "
+        f"({pct_removed:.1%} removed)"
+    )
 
     # Check for date distribution
     if not filtered_data.empty:
         min_date = filtered_data[date_field].min()
         max_date = filtered_data[date_field].max()
-        logger.info(f"Date range in filtered data: {min_date.date()} to {max_date.date()}")
+        logger.debug(f"Date range in filtered data: {min_date.date()} to {max_date.date()}")
 
         # Log monthly distribution
         monthly_counts = filtered_data[date_field].dt.to_period("M").value_counts().sort_index()
-        logger.info(f"Monthly distribution:\n{monthly_counts}")
+        logger.debug(f"Monthly distribution:\n{monthly_counts}")
     else:
         logger.warning("No records remain after date filtering")
 
     # Log completion
     elapsed_time = time.time() - start_time
-    logger.info(f"Date filtering completed in {elapsed_time:.2f} seconds")
+    logger.debug(f"Date filtering completed in {elapsed_time:.2f} seconds")
 
     return filtered_data
 
@@ -701,11 +701,11 @@ def update_status_and_reject_reason(data: pd.DataFrame, score_measures: list[str
 
     # Log status name distribution after update
     status_counts = result["status_name"].value_counts()
-    logger.info(f"status_name distribution after update:\n{status_counts}")
+    logger.debug(f"status_name distribution after update:\n{status_counts}")
 
     # Log reject reason distribution after update
     reject_counts = result["reject_reason"].value_counts()
-    logger.info(f"reject_reason distribution after update:\n{reject_counts}")
+    logger.debug(f"reject_reason distribution after update:\n{reject_counts}")
 
     # Log completion
     elapsed_time = time.time() - start_time
