@@ -114,6 +114,7 @@ def _segment_row(name, actual, out, add, risk_before=2.0, risk_after=1.2):
         "swap_out_production": out,
         "swap_in_production": add,
         "optimum_production": actual - out + add,
+        "production_delta": add - out,
         "actual_risk_pct": risk_before,
         "optimum_risk_pct": risk_after,
     }
@@ -177,12 +178,54 @@ def test_backtest_flags_read_in_plain_language():
 
     bt = pd.DataFrame({"drift_flag": ["OK", "OK", "INCONCLUSIVE", "DRIFT"]})
     text = _backtest_flags_in_words(bt)
-    assert "2 segments hold" in text
-    assert "1 has too few defaults to tell" in text
-    assert "1 runs above what was promised" in text
-    assert "OK" not in text and "INCONCLUSIVE" not in text
+    assert "2 segments in line with their in-sample risk" in text
+    assert "1 with too few defaults to tell" in text
+    assert "1 above its in-sample risk" in text
+    assert "OK" not in text and "INCONCLUSIVE" not in text and "promise" not in text
     assert _backtest_flags_in_words(None) == "see the Out-of-time Validation sheet"
     assert "1 UNKNOWN_FLAG" in _backtest_flags_in_words(pd.DataFrame({"drift_flag": ["UNKNOWN_FLAG"]}))
+
+
+def test_a_missing_backtest_verdict_never_reads_as_a_pass():
+    from src.report.consolidation import _backtest_flags_in_words
+
+    text = _backtest_flags_in_words(pd.DataFrame({"drift_flag": ["—", float("nan"), "OK"]}))
+    assert "2 without a usable out-of-time window" in text
+    assert "1 segment in line with its in-sample risk" in text
+    assert "nan" not in text and "—" not in text
+
+
+def test_bridge_keeps_the_largest_gain_inside_the_chart():
+    """A segment that ADDS the most was clipped: the right side was sized on the largest removal."""
+    from src.report.consolidation_charts import bridge_limits
+
+    rows = [
+        {"name": "gain", "actual": 20e6, "swap_out": 1e6, "swap_in": 5e6},
+        {"name": "cut", "actual": 20e6, "swap_out": 3e6, "swap_in": 0.5e6},
+    ]
+    left, right = bridge_limits(rows)
+    assert right > 5.0 and left > 3.0  # €M, each side beyond its longest bar
+    left, right = bridge_limits([{"name": "cut", "swap_out": 8e6, "swap_in": 0.0}])
+    assert left > 8.0 and right > 0  # an empty side still has room for the zero line
+    assert bridge_limits([{"name": "kept", "swap_out": 0.0, "swap_in": 0.0}]) == (1.0, 1.0)
+
+
+def test_a_segment_with_missing_swap_figures_is_not_counted_as_kept(tmp_path):
+    _make_segment_artifacts(tmp_path)
+    moved_without_swaps = {**_segment_row("seg_x", 5e6, 0.0, 0.0), "optimum_production": 4e6, "production_delta": -1e6}
+    no_figures = {**_segment_row("seg_y", 5e6, float("nan"), float("nan")), "production_delta": 0.0}
+    rows = [
+        {"group": "TOTAL", "period": "main", "scenario": "base", "total_demand": 5e8, **TOTALS},
+        {**_segment_row("seg_a", 10e6, 3e6, 1e6), "production_delta": -2e6},
+        moved_without_swaps,
+        no_figures,
+    ]
+    wb = openpyxl.Workbook()
+    _write_sheet_how_we_got_here(wb, tmp_path, {"seg_a": {}}, pd.DataFrame(rows), "_base")
+    text = " ".join(str(c.value) for row in wb["How We Got Here"].iter_rows() for c in row if c.value is not None)
+    assert "today's policy" not in text  # neither a moved production nor a missing figure is "no change"
+    assert "1 segment(s) without swap figures are not shown" in text
+    assert "The lines add up to the total bridge above" not in text
 
 
 def test_sheet_shows_where_the_change_comes_from(tmp_path):

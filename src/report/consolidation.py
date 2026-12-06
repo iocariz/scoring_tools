@@ -4871,29 +4871,46 @@ def _segment_bridge_rows(consolidated_df: pd.DataFrame | None) -> list[dict]:
             "actual": row.get("actual_production"),
             "swap_out": row.get("swap_out_production"),
             "swap_in": row.get("swap_in_production"),
+            "unchanged": _nothing_moves(row),
         }
         for _, row in _segment_main_rows(consolidated_df).iterrows()
     ]
 
 
+def _nothing_moves(row) -> bool:
+    """Nothing swapped in or out AND the same production: the rule of the decision table. A swap
+    figure that is missing (or a zero beside a production that did move) is not "no change"."""
+    moves = [row.get("production_delta"), row.get("swap_in_production"), row.get("swap_out_production")]
+    return all(value is not None and pd.notna(value) and abs(value) < 1e-9 for value in moves)
+
+
+def _has_swap_figures(row: dict) -> bool:
+    return all(isinstance(row.get(k), int | float) and pd.notna(row.get(k)) for k in ("swap_out", "swap_in"))
+
+
 # What each out-of-time verdict means to a reader who has not seen the backtest: (singular, plural).
+# The verdict compares the realised risk out of time with the realised risk IN SAMPLE under the
+# same cutoffs — not with the predicted figure, which carries reject inference and stress.
 _BACKTEST_FLAG_WORDS = {
-    "OK": ("segment holds (realised risk within sampling noise of the in-sample one)",
-           "segments hold (realised risk within sampling noise of the in-sample one)"),
-    "BELOW": ("comes in below what was promised", "come in below what was promised"),
-    "INCONCLUSIVE": ("has too few defaults to tell", "have too few defaults to tell"),
-    "DRIFT": ("runs above what was promised", "run above what was promised"),
-    "FAILED": ("could not be checked", "could not be checked"),
+    "OK": ("segment in line with its in-sample risk (within sampling noise)",
+           "segments in line with their in-sample risk (within sampling noise)"),
+    "BELOW": ("below its in-sample risk", "below their in-sample risk"),
+    "INCONCLUSIVE": ("with too few defaults to tell", "with too few defaults to tell"),
+    "DRIFT": ("above its in-sample risk", "above their in-sample risk"),
+    "FAILED": ("that could not be checked", "that could not be checked"),
 }  # fmt: skip
+_BACKTEST_NO_WINDOW = ("without a usable out-of-time window", "without a usable out-of-time window")
 
 
 def _backtest_flags_in_words(bt: pd.DataFrame | None) -> str:
-    """The out-of-time verdicts as a sentence fragment; an unknown flag is shown as it is."""
+    """The out-of-time verdicts as a sentence fragment. A missing verdict reads as missing, never
+    as a pass; an unknown flag is shown as it is."""
     if bt is None or bt.empty or "drift_flag" not in bt.columns:
         return "see the Out-of-time Validation sheet"
+    flags = bt["drift_flag"].map(lambda f: "—" if pd.isna(f) or not str(f).strip() else str(f).strip())
     parts = []
-    for flag, n in bt["drift_flag"].astype(str).value_counts().items():
-        words = _BACKTEST_FLAG_WORDS.get(flag)
+    for flag, n in flags.value_counts().items():
+        words = _BACKTEST_NO_WINDOW if flag == "—" else _BACKTEST_FLAG_WORDS.get(flag)
         parts.append(f"{int(n)} {words[0] if n == 1 else words[1]}" if words else f"{int(n)} {flag}")
     return ", ".join(parts)
 
@@ -4949,7 +4966,8 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
     )
     specs, n_cells, n_frontier = _collect_frontier_specs(output_base, segments, suffix, consolidated_df)
     bridge_rows = _segment_bridge_rows(consolidated_df)
-    n_kept = sum(1 for r in bridge_rows if r["swap_out"] == 0 and r["swap_in"] == 0)
+    n_kept = sum(1 for r in bridge_rows if r["unchanged"])
+    n_without_swaps = sum(1 for r in bridge_rows if not _has_swap_figures(r))
     kept_str = (
         f" {n_kept} segment{' keeps' if n_kept == 1 else 's keep'} today's policy (not optimised, or nothing to change)."
         if n_kept
@@ -4996,8 +5014,9 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
         (
             "Check it on newer loans",
             "The chosen cutoffs are applied unchanged to newer loans that took no part in the choice, and "
-            f"their realised risk is compared with what was expected: {flags_str}. Figures and confidence "
-            "intervals by segment are on the Out-of-time Validation sheet.",
+            "their realised risk is compared with the realised risk of the same cutoffs on the loans the "
+            f"choice was made on: {flags_str}. Figures and confidence intervals by segment are on the "
+            "Out-of-time Validation sheet.",
         ),
     ]
     row = 5
@@ -5064,7 +5083,12 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
         cap.value = (
             "Reading: one line per segment, the largest reduction on top. Red = production the segment stops "
             "writing, green = production it newly approves; the bold figure is the net change and its share of "
-            "the segment's production today. The lines add up to the total bridge above."
+            "the segment's production today. "
+        ) + (
+            f"{n_without_swaps} segment(s) without swap figures are not shown, so the lines do not add up to "
+            "the total bridge above."
+            if n_without_swaps
+            else "The lines add up to the total bridge above."
         )
         cap.font = _FONT_SUBTITLE
         ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=12)
@@ -5088,7 +5112,8 @@ def _write_sheet_how_we_got_here(wb, output_base, segments: dict, consolidated_d
             "nothing above the curve is achievable. The dashed line is the risk budget; the circle is today's "
             "portfolio and the star the proposed policy — the most production available without crossing the "
             "budget. A circle below the curve means the same risk could carry more production than today. Each "
-            "panel is zoomed on that region, not on the whole curve; segments kept as today have no panel. The curve and the star are on the optimizer's grid basis; the production figures "
+            "panel is zoomed on that region, not on the whole curve; a segment without a frontier (not optimised) "
+            "has no panel. The curve and the star are on the optimizer's grid basis; the production figures "
             "elsewhere in this workbook are reconciled to the loan-level audit and can sit a few percent away."
         )
         cap.font = _FONT_SUBTITLE

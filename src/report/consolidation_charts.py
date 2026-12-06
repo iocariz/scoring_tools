@@ -135,7 +135,7 @@ def render_segment_bridge(rows: list[dict], out_path: Path) -> Path | None:
 
     fig, ax = plt.subplots(figsize=(8.8, 1.3 + 0.46 * len(rows)), dpi=150)
     fig.patch.set_facecolor("white")
-    largest = max(max(r["swap_out"], r["swap_in"]) for r in rows) / _M or 1.0
+    left, right = bridge_limits(rows)
     for y, row in enumerate(rows):
         out, add = row["swap_out"] / _M, row["swap_in"] / _M
         net = add - out
@@ -147,7 +147,7 @@ def render_segment_bridge(rows: list[dict], out_path: Path) -> Path | None:
         if add > 0:
             ax.annotate(f"+ {_fmt_eur_m(row['swap_in'])}", (add, y), xytext=(4, 0), textcoords="offset points",
                         ha="left", va="center", fontsize=8.5, color=_TEXT)  # fmt: skip
-        if out == 0 and add == 0:
+        if row.get("unchanged", out == 0 and add == 0):
             summary = "kept as today"
         else:
             actual = row.get("actual")
@@ -159,8 +159,9 @@ def render_segment_bridge(rows: list[dict], out_path: Path) -> Path | None:
     ax.axvline(0, color=_GREY, linewidth=1, zorder=2)
     ax.set_yticks(range(len(rows)))
     ax.set_yticklabels([r["name"] for r in rows], fontsize=9, color=_TEXT)
-    ax.set_xlim(-largest * 1.35, largest * 0.75)
-    ax.xaxis.set_major_formatter(lambda v, _: f"{abs(v):,.0f}M")
+    ax.set_xlim(-left, right)
+    decimals = 0 if max(left, right) >= 5 else 1  # small moves would all read "0M"
+    ax.xaxis.set_major_formatter(lambda v, _: f"{abs(v):,.{decimals}f}M")
     ax.set_xlabel("production removed (left)  ·  production added (right), €", fontsize=8.5, color=_GREY)
     _style_axes(ax)
     ax.yaxis.grid(False)
@@ -169,6 +170,22 @@ def render_segment_bridge(rows: list[dict], out_path: Path) -> Path | None:
     fig.savefig(out_path, facecolor="white", bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
     return out_path
+
+
+_BRIDGE_LABEL_ROOM = 1.35  # each side of the bridge leaves room for the figure beside its longest bar
+_BRIDGE_MIN_SIDE = 0.25  # ...and a side with little or nothing on it keeps a quarter of the other's width
+
+
+def bridge_limits(rows: list[dict]) -> tuple[float, float]:
+    """Width (in €M) of the removed (left) and added (right) sides of the per-segment bridge.
+
+    Each side is sized on its own longest bar: sizing both on the largest removal clipped the
+    bar — and lost the figure — of a segment that adds more than 0.75x that amount.
+    """
+    removed = max((abs(r["swap_out"]) for r in rows), default=0.0) / _M
+    added = max((abs(r["swap_in"]) for r in rows), default=0.0) / _M
+    floor = _BRIDGE_MIN_SIDE * max(removed, added) * _BRIDGE_LABEL_ROOM or 1.0
+    return max(removed * _BRIDGE_LABEL_ROOM, floor), max(added * _BRIDGE_LABEL_ROOM, floor)
 
 
 _WINDOW_FACTOR = 1.5  # the panel shows the frontier up to 1.5x the furthest point of interest
