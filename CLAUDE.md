@@ -134,18 +134,35 @@ uv run python generate_hri_deck.py --runs-dir output/exp_hri --segment exp-no-pr
 # b2 1.10%). I.e. the HRI comfort zone is STRICTER than the b2 one (neutral would be 0.96%), and the indicators rank cells alike
 # (Spearman 0.91). Out of time (MR, raw booked): A 0.99% b2 / 0.96% HRI, B 1.04% / 0.99% — no visible advantage for the HRI decision.
 
-# UPDATE 2026-12-03 — comfort zones revised by the business to b2 1.10% / HRI 0.95% (runs under output/exp_hri_110_095/{A,B}; the
-# committed deck is built from them: `--runs-dir output/exp_hri_110_095 --equivalence-runs output/exp_hri/all_b2 output/exp_hri/all_hri`).
+# UPDATE 2026-12-03 — comfort zones revised by the business to b2 1.10% / HRI 0.95% (runs under output/exp_hri_110_095/{A,B}, each
+# segment its own model; the deck committed until 2026-12-06 was built from them: `--runs-dir output/exp_hri_110_095
+# --equivalence-runs output/exp_hri/all_b2 output/exp_hri/all_hri`).
 # b2 decision €96.9M with HRI 0.976%; HRI decision €92.4M (−4.7%) with b2 1.08%; at equal exigency HRI ordering gives €97.3M (+0.4%,
 # b2 1.12%). Still not equivalent (neutral HRI would be 0.98%, ratio 0.89 on the accepted book vs 0.86 implied), but the gap halved
 # against the 1.05% / 0.91% pair above (−8.4%), and the indicator's own effect is now nil. Note the pipeline's B decision sits on a
 # thinned frontier (risk_step 0.05 → HRI 0.945, €92.4M); the exact MILP optimum at HRI ≤ 0.95% is €92.9M (−4.1%).
 # Equivalence by segment (deck slide 9, 10 slides in all): with two batches of EVERY segment under <runs-dir>/all_b2 and
 # <runs-dir>/all_hri (or --equivalence-runs B2_DIR HRI_DIR), each segment's b2 decision is valued on its HRI surface and its HRI is
-# the target that keeps today's exigency. The committed deck's batches ran on a copy of segments.toml without `modelling_supersegment` (each segment its own model), because
+# the target that keeps today's exigency. The 2026-12-03 deck's batches ran on a copy of segments.toml without `modelling_supersegment` (each segment its own model), because
 # HRI mode refused the shared model until 2026-12-05. With the shared model (output/exp_hri_shared/{b2,all_hri}) the equivalent HRI/b2
 # ratio by segment runs 0.80–1.03 instead of 0.86–0.99 (conso-known-no-premium 0.94, ab 0.84, cd 0.80, ef 0.99, pl-known-premium 0.89,
-# precon 0.82, pl-new 1.03) — the deck has NOT been rebuilt on these.
+# precon 0.82, pl-new 1.03).
+# UPDATE 2026-12-06 — the committed deck is rebuilt on the SHARED model, as in production (supersedes the 2026-12-03 figures above,
+# kept as the decision log): `--runs-dir output/exp_hri_shared_110_095 --equivalence-runs output/exp_hri_shared/b2 output/exp_hri_shared/all_hri`
+# (A/B = the pooled no-premium population with `modelling_supersegment = "direct"`, same comfort zones b2 1.10% / HRI 0.95%).
+# THE SIGN FLIPS: b2 decision €94.2M (b2 1.09%, HRI 0.980%); HRI decision €97.0M (+2.9%, b2 1.14% — above the b2 target); at equal
+# exigency HRI ordering gives €102.1M (+8.3%, b2 1.22%), i.e. ordering +8.3% and the stricter target −5.0%. The target is still
+# stricter than its equivalent (0.98%; ratio 0.90 on the accepted book vs 0.86 implied) but the indicator's own effect is no longer
+# nil: with the shared HRI model the two indicators pick visibly different cells (7 only-b2 vs 19 only-HRI at equal exigency;
+# Spearman still 0.91). NOT confirmed out of time (MR, raw booked): A 1.02% b2 / 0.94% HRI, B 1.07% / 1.05%, C 1.11% / 1.07% — the
+# b2 decision is the only one under 0.95% afterwards, so the in-sample gain of HRI ordering reads as fitted to the modelled HRI
+# surface until shown otherwise. HRI interval of B: 0.945% [0.74–1.15] — target and equivalent both inside. Exact MILP optimum at
+# HRI ≤ 0.95%: €97.5M (+3.4%); the pipeline's B sits on the thinned frontier (HRI 0.946%). Equivalence by segment as listed above
+# (0.80–1.03; 4 of 7 segments above the implied 0.86).
+# The deck's sign-dependent sentences ("recorta/aumenta", "acepta menos/más", which decision meets the target afterwards, the
+# closing recommendation) live in src/studies/hri/wording.py and are chosen from the figures — they were fixed text written for the
+# first result and became false with this one. The deck is still 10 slides; the closing slide gains "¿Fiarse de la ganancia del
+# HRI?" when the ordering gain exceeds 1% and the later cohort does not confirm it.
 # 2026-12-02: the business confirmed the HRI comfort zone (0.91% vs b2 1.05%) is MEANT to be equivalent. It is not: the equivalent
 # HRI/b2 ratio by segment runs 0.86–0.99 (conso-known-no-premium 0.96, ab 0.90, cd 0.87, ef 0.99, pl-known-premium 0.93, precon
 # 0.86, pl-new 0.96) against the 0.87 the comfort zones imply, and it is always higher on the accepted book than on everything

@@ -169,7 +169,22 @@ def compare(runs_dir: Path, segment: str, b2: str = "A", hri: str = "B") -> dict
         "booked_cells": len(booked),
         "mr_actual_hri_pct": _rate(mr["h_num_h6_boo"].sum(), mr["h_den_h6_boo"].sum(), 100),
         "mr_actual_b2_pct": _rate(mr["todu_30ever_h6_boo"].sum(), mr["todu_amt_pile_h6_boo"].sum(), 700),
+        "hri_ci": hri_interval(data(hri)),
     }
+
+
+def hri_interval(run_data: Path) -> tuple[float, float] | None:
+    """The 95% interval of the HRI of a run's own decision (in %), or ``None`` for a run made
+    before the pipeline computed it."""
+    path = run_data / "risk_production_summary_table_base.csv"
+    if not path.exists():
+        return None
+    table = pd.read_csv(path)
+    optimum = table[table["Metric"] == "Optimum selected"]
+    if optimum.empty or not {"hri_ci_lower", "hri_ci_upper"} <= set(table.columns):
+        return None
+    lower, upper = float(optimum["hri_ci_lower"].iloc[0]), float(optimum["hri_ci_upper"].iloc[0])
+    return None if pd.isna(lower) or pd.isna(upper) else (lower, upper)
 
 
 def segment_equivalences(b2_dir: Path, hri_dir: Path) -> pd.DataFrame:
