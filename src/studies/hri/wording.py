@@ -8,10 +8,13 @@ más y el efecto del orden es grande: cada frase de aquí se decide con las cifr
 
 from __future__ import annotations
 
+import math
+
 from src.studies.apple.followup_deck import es, meur
 
 SMALL_EFFECT = 0.01  # por debajo de un 1 % de producción, el efecto del orden «cambia poco»
 SAME_RATE_PP = 0.02  # dos tasas a menos de 0,02 pp se leen como iguales
+NO_EFFECT = 0.0005  # una producción que se mueve menos de un 0,05 % se imprime como 0,0 %
 
 
 def delta_pct(new: float, old: float) -> str:
@@ -45,13 +48,20 @@ def _order_is_small(r: dict) -> bool:
 def lead(r: dict) -> str:
     """El párrafo de la portada."""
     b2, hri, equal = r["b2"], r["hri"], r["equal"]
-    verb = "recorta" if net_effect(r) < 0 else "aumenta"
+    net = net_effect(r)
+    change = (
+        "apenas cambia la producción propuesta"
+        if abs(net) < NO_EFFECT
+        else f"{'recorta' if net < 0 else 'aumenta'} la producción propuesta un {es(abs(100 * net))} %"
+    )
     text = (
         f"Con las zonas de confort tal como están (b2 {es(r['target_b2'], 2)} %, HRI {es(r['target_hri'], 2)} %), pasar al HRI "
-        f"{verb} la producción propuesta un {es(abs(100 * net_effect(r)))} %. "
+        f"{change}. "
     )
     if _order_is_small(r):
-        text += f"Casi todo el efecto viene de que el objetivo de HRI es {_exigency(r)}, no de que el indicador ordene distinto. "
+        level_explains_it = abs(net) >= NO_EFFECT and (net < 0) == stricter(r)  # only if it points the same way
+        if level_explains_it:
+            text += f"Casi todo el efecto viene de que el objetivo de HRI es {_exigency(r)}, no de que el indicador ordene distinto. "
     else:
         text += (
             f"Son dos efectos: elegir las celdas con el HRI ({delta_pct(equal.production, b2.production)}) y un objetivo de "
@@ -127,14 +137,18 @@ def bridge_level_step(r: dict) -> tuple[str, str]:
 
 
 def bridge_result(r: dict) -> str:
-    hri = r["hri"]
+    hri, target = r["hri"], r["target_b2"]
     net = f"{delta_pct(hri.production, r['b2'].production)} neto. "
-    if hri.b2_pct < r["target_b2"]:
-        return net + f"La zona de confort de HRI equivale a un b2 más estricto que el {es(r['target_b2'], 2)} % de hoy."
-    return (
-        net
-        + f"La decisión con HRI acaba con un b2 de {es(hri.b2_pct, 2)} %, por encima del {es(r['target_b2'], 2)} % de hoy."
-    )
+    shown, shown_target = round(hri.b2_pct, 2), round(target, 2)  # as printed: equal figures must not read as different
+    if shown < shown_target:
+        return net + f"La zona de confort de HRI equivale a un b2 más estricto que el {es(target, 2)} % de hoy."
+    where = "por encima del" if shown > shown_target else "en línea con el"
+    return net + f"La decisión con HRI acaba con un b2 de {es(hri.b2_pct, 2)} %, {where} {es(target, 2)} % de hoy."
+
+
+def _after_is_known(*decisions) -> bool:
+    """¿Tienen HRI observado en la cohorte posterior todas las decisiones dadas?"""
+    return all(d is not None and not math.isnan(d.mr_hri_pct) for d in decisions)
 
 
 def _hri_is_worse_after(r: dict) -> bool:
@@ -143,6 +157,8 @@ def _hri_is_worse_after(r: dict) -> bool:
 
 def after_title(r: dict) -> str:
     decisions = [d for d in (r["b2"], r["hri"], r["equal"]) if d]
+    if not _after_is_known(*decisions):
+        return "Fuera de muestra: lo que dan las mismas celdas después"
     if all(d.mr_hri_pct > r["target_hri"] for d in decisions):
         return "Fuera de muestra, ninguna cumple el objetivo de HRI"
     if _hri_is_worse_after(r):
@@ -153,6 +169,11 @@ def after_title(r: dict) -> str:
 def after_summary(r: dict) -> tuple[str, str]:
     """El punto del resumen sobre la cohorte posterior (decisiones A y B)."""
     b2, hri, target = r["b2"], r["hri"], r["target_hri"]
+    if not _after_is_known(b2, hri):
+        return (
+            "Fuera de muestra no se puede comparar.",
+            "La cohorte posterior no tiene HRI observado en las celdas de las dos decisiones.",
+        )
     meets = {
         (False, False): "Ninguna cumple",
         (True, False): "Solo la de hoy cumple",
@@ -179,6 +200,8 @@ def after_bullet(r: dict) -> tuple[str, str]:
         + (f" y el de C {es(equal.mr_hri_pct, 2)} %" if equal else "")
         + f", frente a {es(b2.mr_hri_pct, 2)} % de la decisión de hoy"
     )
+    if not _after_is_known(b2, hri):
+        return "Sin dato posterior para comparar.", figures + "."
     if not _hri_is_worse_after(r):
         return "La decisión tomada con HRI sale mejor en HRI.", figures + "."
     same_in_b2 = "; en b2 pasa lo mismo" if hri.mr_b2_pct > b2.mr_b2_pct else ""
@@ -195,16 +218,19 @@ def recalibrate(r: dict) -> str:
     target = es(r["target_hri"], 2)
     text = f"Si debe equivaler al de b2, {target} % no lo es: para esta población el equivalente es {es(b2.hri_pct, 2)} %. "
     net = delta_pct(hri.production, b2.production)
-    if net_effect(r) < 0:
+    if stricter(r) and net_effect(r) < 0:
         return text + (
             f"Con {target} % se endurece la política y se pierde un {es(abs(100 * net_effect(r)))} % de producción "
             "sin haberlo decidido."
         )
-    if not equal:
-        return text + f"Con {target} % la producción propuesta cambia un {net} sin haberlo decidido."
-    return text + (
-        f"Con {target} % el objetivo es {_exigency(r)} ({delta_pct(hri.production, equal.production)} de producción); "
-        f"en la muestra lo compensa elegir las celdas con el HRI ({net} neto), con un b2 de {es(hri.b2_pct, 2)} %."
+    if stricter(r) and equal and order_effect(r) > 0:
+        return text + (
+            f"Con {target} % el objetivo es más exigente ({delta_pct(hri.production, equal.production)} de producción); "
+            f"en la muestra lo compensa elegir las celdas con el HRI ({net} neto), con un b2 de {es(hri.b2_pct, 2)} %."
+        )
+    return (
+        text
+        + f"Con {target} % la producción propuesta cambia un {net} frente a la decisión de hoy sin haberlo decidido."
     )
 
 
@@ -212,7 +238,7 @@ def unconfirmed_gain(r: dict) -> tuple[str, str] | None:
     """La ganancia de ordenar por HRI en la muestra, cuando la cohorte posterior no la confirma."""
     b2, equal = r["b2"], r["equal"]
     order = order_effect(r)
-    if order is None or order < SMALL_EFFECT or equal.mr_hri_pct <= b2.mr_hri_pct:
+    if order is None or order < SMALL_EFFECT or not _after_is_known(b2, equal) or equal.mr_hri_pct <= b2.mr_hri_pct:
         return None
     return (
         "¿Fiarse de la ganancia del HRI?",

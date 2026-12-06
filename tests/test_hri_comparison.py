@@ -313,3 +313,30 @@ class TestWordingFollowsTheSign:
 
         assert "1,07 %" in text and "0,94 %" in text and "no está confirmada" in text
         assert unconfirmed_gain(self._less()) is None  # ordering gain under 1%: nothing to confirm
+
+    def test_missing_out_of_time_hri_is_not_read_as_better(self):
+        from src.studies.hri.wording import after_bullet, after_summary, after_title, unconfirmed_gain
+
+        r = self._result(97.0e6, 102.1e6, b_after=float("nan"), c_after=float("nan"))
+
+        assert "mejor" not in after_title(r)
+        assert "no se puede comparar" in after_summary(r)[0] and "cumple" not in after_summary(r)[1]
+        assert "mejor" not in after_bullet(r)[0]
+        assert unconfirmed_gain(r) is None
+
+    def test_looser_target_is_not_described_as_tightening(self):
+        from src.studies.hri.wording import lead, recalibrate
+
+        loss = self._less() | {"target_hri": 1.05}  # looser than the 0.98 equivalent, yet production falls
+        gain = self._more() | {"target_hri": 1.05}
+
+        assert "se endurece" not in recalibrate(loss) and "se pierde" not in recalibrate(loss)
+        assert "lo compensa" not in recalibrate(gain)
+        assert "viene de que el objetivo" not in lead(loss)  # a looser target cannot explain a cut
+
+    def test_b2_in_line_with_its_target_is_not_called_above_it(self):
+        from src.studies.hri.wording import bridge_result
+
+        assert "en línea con el 1,10 %" in bridge_result(self._result(97.0e6, 102.1e6, b_b2=1.101))
+        assert "por encima del 1,10 %" in bridge_result(self._more())
+        assert "más estricto que el 1,10 %" in bridge_result(self._less())
