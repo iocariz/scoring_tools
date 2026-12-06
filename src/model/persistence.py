@@ -173,6 +173,55 @@ def safe_joblib_load(pkl_path: str | Path) -> Any:
     return joblib.load(resolved)
 
 
+HRI_PAIR_FILENAME = "hri_pair.joblib"
+_HRI_TRAINING_COLUMNS = ("h_num_h6", "h_den_h6", "n_observations")
+
+
+def has_hri_pair(model_dir: str | Path) -> bool:
+    """Does this versioned model directory carry a complete (signed) HRI model pair?
+
+    The sidecar is written last, so a save that died halfway does not count: the directory is
+    then treated as having no pair (retrained under ``--reuse-models``) instead of failing the
+    integrity check in every member segment.
+    """
+    path = Path(model_dir) / HRI_PAIR_FILENAME
+    return path.is_file() and path.with_name(path.name + SIDE_CAR_SUFFIX).is_file()
+
+
+def save_hri_pair(model_dir: str | Path, hri_inference: dict, den_model: Any) -> Path:
+    """Persist the HRI model pair (rate model + ``h_den_h6`` exposure model) inside *model_dir*.
+
+    Only what the pipeline reads from a reused pair is kept: the rate model with its CV score
+    (the no-signal rule), its features, and the HRI columns of the training aggregate (the flat
+    prior and the cap on predicted rates). Signed like every other pickle of the project.
+    """
+    info = hri_inference["best_model_info"]
+    training = hri_inference.get("all_data")
+    if training is not None:
+        training = training[[c for c in _HRI_TRAINING_COLUMNS if c in training.columns]].copy()
+    payload = {
+        "best_model_info": {k: info[k] for k in ("model", "name", "cv_mean_r2", "cv_std_r2") if k in info},
+        "features": list(hri_inference["features"]),
+        "all_data": training,
+        "den_model": den_model,
+    }
+    path = Path(model_dir) / HRI_PAIR_FILENAME
+    tmp = path.with_name(path.name + ".tmp")
+    joblib.dump(payload, tmp)
+    os.replace(tmp, path)
+    write_integrity_sidecar(path)
+    return path
+
+
+def load_hri_pair(model_dir: str | Path) -> tuple[dict, Any] | None:
+    """The ``(hri_inference, den_model)`` saved in *model_dir*, or ``None`` when it has none."""
+    if not has_hri_pair(model_dir):
+        return None
+    payload = safe_joblib_load(Path(model_dir) / HRI_PAIR_FILENAME)
+    den_model = payload.pop("den_model")
+    return payload, den_model
+
+
 def save_model_with_metadata(
     model,
     features: list[str],

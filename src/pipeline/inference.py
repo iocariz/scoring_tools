@@ -7,7 +7,13 @@ from loguru import logger
 
 from src.core.config import OutputPaths, PreprocessingSettings
 from src.model.inference_optimized import inference_pipeline, todu_average_inference
-from src.model.persistence import load_model_for_prediction, safe_joblib_load, validate_reused_model_config
+from src.model.persistence import (
+    load_hri_pair,
+    load_model_for_prediction,
+    safe_joblib_load,
+    save_hri_pair,
+    validate_reused_model_config,
+)
 
 
 def run_inference_phase(
@@ -15,8 +21,13 @@ def run_inference_phase(
     settings: PreprocessingSettings,
     model_path: str = None,
     output: OutputPaths | None = None,
+    train_hri_pair: bool = False,
 ) -> tuple[dict, Any]:
     """Run risk inference: either load a pre-trained model or train a new one.
+
+    The HRI model pair is trained (and saved beside the risk model) when the configuration
+    optimises HRI, or when *train_hri_pair* asks for it: a supersegment is trained on the base
+    configuration, and it is a member segment that may optimise HRI.
 
     Args:
         data_clean: Cleaned DataFrame from preprocessing
@@ -68,14 +79,17 @@ def run_inference_phase(
                 f"training on all supplied rows."
             )
 
+    wants_hri = getattr(settings, "risk_indicator", "b2_ever_h6") == "hri_h6"
+
     if model_path:
-        if getattr(settings, "risk_indicator", "b2_ever_h6") == "hri_h6":
-            # Persisted model dirs carry only the b2 pair — reusing them cannot supply the
-            # HRI rate/denominator models the hri_h6 target needs. Fail loudly (an
-            # optimization target never silently degrades to the wrong metric).
+        hri_pair = load_hri_pair(model_path) if wants_hri else None
+        if wants_hri and hri_pair is None:
+            # A model saved before the pair was persisted (or trained for b2 only) cannot supply
+            # the HRI rate/exposure models. Fail loudly: an optimization target never silently
+            # degrades to the wrong metric.
             raise RuntimeError(
-                "risk_indicator='hri_h6' does not support --model-path / supersegment model reuse: "
-                "saved model directories only contain the b2 model pair. Train fresh models "
+                f"risk_indicator='hri_h6': the saved model at {model_path} has no HRI model pair "
+                "(it was trained before the pair was persisted, or for b2 only). Retrain it "
                 "(drop --reuse-models / --model-path) or set risk_indicator='b2_ever_h6'."
             )
         # Load pre-trained model from supersegment
@@ -102,6 +116,13 @@ def run_inference_phase(
             "model_path": model_path,
             "model_variables": model_variables,
         }
+        if hri_pair is not None:
+            risk_inference["hri_inference"], risk_inference["hri_den_model"] = hri_pair
+            logger.info(
+                f"[{segment}] HRI model pair loaded from {model_path} | rate: "
+                f"{hri_pair[0]['best_model_info'].get('name', 'Unknown')} "
+                f"(CV R2={hri_pair[0]['best_model_info'].get('cv_mean_r2', 0):.4f})"
+            )
 
         # Exposure-model pairing (audit F3): risk models are versioned per training run,
         # but the exposure (todu) model used to be saved UNVERSIONED at the models root and
@@ -245,8 +266,17 @@ def run_inference_phase(
         # model. Stashed on risk_inference so the repesca fill downstream
         # (compute_pre_reject_inference_data) can invert rate x den -> h_num.
         # The b2 pair above still trains — both indicators stay reported.
-        if getattr(settings, "risk_indicator", "b2_ever_h6") == "hri_h6":
-            logger.info(f"[{segment}] Training HRI model pair (risk_indicator='hri_h6')")
+        missing_hri = [c for c in ("h_num_h6", "h_den_h6") if c not in settings.indicators]
+        if train_hri_pair and not wants_hri and missing_hri:
+            # Asked for on behalf of a member segment (supersegment training on the base config).
+            # Without the columns only that member can fail — and it will, loudly, when it finds
+            # no pair to load. The b2 members of the supersegment must still get their model.
+            logger.warning(
+                f"[{segment}] The HRI model pair was requested for a member segment but `indicators` lacks "
+                f"{missing_hri} — the pair is NOT trained; segments that optimise HRI on this model will fail."
+            )
+        elif wants_hri or train_hri_pair:
+            logger.info(f"[{segment}] Training HRI model pair")
             hri_inference = inference_pipeline(
                 data=train_data,
                 bins=bins_tuple,
@@ -274,6 +304,11 @@ def run_inference_phase(
             )
             risk_inference["hri_inference"] = hri_inference
             risk_inference["hri_den_model"] = reg_hden
+            # Saved inside the versioned directory so the pair travels with the risk model it
+            # was trained beside. Unlike the exposure model there is no fallback: a failed save
+            # must stop here, not in every member segment later.
+            if saved_model_dir:
+                save_hri_pair(saved_model_dir, hri_inference, reg_hden)
             hri_info = hri_inference["best_model_info"]
             logger.info(
                 f"[{segment}] HRI models trained | rate: {hri_info['name']} "
