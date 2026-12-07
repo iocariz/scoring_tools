@@ -1,7 +1,8 @@
 version: 2
 updates:
-  # Python dependencies
-  - package-ecosystem: "pip"
+  # Python dependencies: the lock file the project runs on (`uv run`, `uv sync`).
+  # It was "pip", which only bumped requirements.txt, a file nothing installs from.
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
