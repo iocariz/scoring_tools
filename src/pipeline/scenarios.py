@@ -112,6 +112,15 @@ def _hri_interval(data_booked: pd.DataFrame, shrinkage: object | None, bootstrap
     }
 
 
+def _selection_bootstrap_basis(settings, b2_shrinkage, hri_shrinkage) -> tuple:
+    """(indicator, multiplier, shrinkage) the selection-aware bootstrap must run on: the run's SELECTED
+    indicator, so its re-selection, its interval and the ``ci_upper`` rule describe the selection that
+    was made. An HRI-optimised run re-selects on the HRI pair with the HRI shrinkage and no multiplier."""
+    indicator = settings.selected_indicator
+    is_b2 = settings.risk_indicator == "b2_ever_h6"
+    return indicator, float(indicator.multiplier(settings)), b2_shrinkage if is_b2 else hri_shrinkage
+
+
 def _resolve_selection(
     selection_risk_basis: str, sel_boot, current_risk: float, segment: str
 ) -> tuple[int | None, str, bool | None]:
@@ -243,16 +252,12 @@ def run_scenario_analysis(
 
     shrinkage = build_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True))
 
+    hri_shrinkage = build_hri_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True))
+    # Re-selection runs on the indicator the optimiser targeted (b2 or HRI), in its units.
+    sel_indicator, sel_multiplier, sel_shrinkage = _selection_bootstrap_basis(settings, shrinkage, hri_shrinkage)
+
     sel_boot = None
-    if settings.risk_indicator != "b2_ever_h6":
-        # The selection-aware bootstrap simulates re-selection on the b2 basis — with a
-        # different target indicator its diagnostics (and the ci_upper rule below) would
-        # describe the WRONG selection. Skip loudly rather than compute a wrong number.
-        logger.warning(
-            f"[{segment}] selection-aware bootstrap skipped: it operates on the b2 basis and "
-            f"risk_indicator={settings.risk_indicator} — selection CIs are unavailable in this mode."
-        )
-    elif grid is not None and pareto_masks:
+    if grid is not None and pareto_masks:
         from src.analysis.selection_uncertainty import selection_aware_bootstrap
 
         sel_boot = selection_aware_bootstrap(
@@ -261,16 +266,17 @@ def run_scenario_analysis(
             pareto_masks=pareto_masks,
             variables=settings.variables,
             threshold=current_risk,
-            multiplier=settings.multiplier,
+            multiplier=sel_multiplier,
             annual_coef=annual_coef_main,
             rejected_loans=rejected_loans_main if not rejected_loans_main.empty else None,
             rep_cells=data_summary_desagregado,
             n_bootstraps=settings.n_bootstraps,
-            shrinkage=shrinkage,
+            shrinkage=sel_shrinkage,
+            indicator=sel_indicator,
         )
         if sel_boot is not None:
             logger.info(
-                f"[{segment}] Scenario {scenario_name} selection-aware CI: "
+                f"[{segment}] Scenario {scenario_name} selection-aware CI ({sel_indicator.key}): "
                 f"risk [{sel_boot.risk_ci_sel_lower:.4f}, {sel_boot.risk_ci_sel_upper:.4f}]% | "
                 f"winner's-curse optimism {sel_boot.selection_optimism_pp:+.4f}pp | "
                 f"re-selection in {sel_boot.reselect_pct:.0f}% of replicates"
@@ -369,11 +375,7 @@ def run_scenario_analysis(
     logger.debug(f"[{segment}] Scenario {scenario_name} CI: {ci_data}")
     # The same policy's HRI, on the HRI headline's own basis (shrunk and blended with the modelled
     # HRI of the rejected demand only when this run trained the HRI model pair).
-    hri_ci = _hri_interval(
-        data_booked,
-        build_hri_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True)),
-        bootstrap_kwargs,
-    )
+    hri_ci = _hri_interval(data_booked, hri_shrinkage, bootstrap_kwargs)
     if hri_ci:
         logger.info(
             f"[{segment}] Scenario {scenario_name} HRI CI: [{hri_ci['hri_ci_lower']:.4f}, "
@@ -526,9 +528,13 @@ def run_scenario_analysis(
     summary_table["risk_ci_sel_upper"] = np.nan
     summary_table["selection_optimism_pp"] = np.nan
     summary_table["selection_reselect_pct"] = np.nan
+    # risk_ci_sel_* are in the SELECTED indicator's units (HRI % for an HRI-optimised run) — unlike
+    # risk_ci_*, which always decorates the b2 column. The column says which.
+    summary_table["selection_ci_indicator"] = None
     if sel_boot is not None:
         mask_opt = summary_table["Metric"] == "Optimum selected"
         if mask_opt.any():
+            summary_table.loc[mask_opt, "selection_ci_indicator"] = sel_indicator.key
             summary_table.loc[mask_opt, "risk_ci_sel_lower"] = sel_boot.risk_ci_sel_lower
             summary_table.loc[mask_opt, "risk_ci_sel_upper"] = sel_boot.risk_ci_sel_upper
             summary_table.loc[mask_opt, "selection_optimism_pp"] = sel_boot.selection_optimism_pp

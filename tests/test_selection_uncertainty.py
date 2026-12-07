@@ -214,3 +214,81 @@ def test_config_selection_risk_basis_validation():
 
     with pytest.raises(ValidationError):
         PreprocessingSettings(**base, selection_risk_basis="bogus")
+
+
+# --- HRI as the selected indicator (2026-12-07): the bootstrap re-selects on the HRI pair ---
+
+
+def _hri_loans(n_risky=40, seed=0):
+    """Loans whose b2 pair says cell (2,2) is safe and whose HRI pair says it is risky.
+
+    The HRI numerator is sparse: NaN means 'no event', the loan still counts in the exposure.
+    """
+    rng = np.random.RandomState(seed)
+    rows = []
+    for v0, v1 in [(1, 1), (1, 2), (2, 1)]:
+        for _ in range(200):
+            rows.append({"v0": v0, "v1": v1, "oa_amt_h0": 100.0, "todu_30ever_h6": 0.0,
+                         "todu_amt_pile_h6": 100.0, "h_num_h6": np.nan, "h_den_h6": 100.0})  # fmt: skip
+    for _ in range(n_risky):
+        bad = rng.binomial(1, 0.5)
+        rows.append({"v0": 2, "v1": 2, "oa_amt_h0": 100.0, "todu_30ever_h6": 0.0, "todu_amt_pile_h6": 100.0,
+                     "h_num_h6": 10.0 if bad else np.nan, "h_den_h6": 100.0})  # fmt: skip
+    return pd.DataFrame(rows)
+
+
+def test_hri_indicator_evaluates_candidates_on_the_hri_pair():
+    from src.core.risk_indicators import HRI_H6
+
+    loans = _hri_loans()
+    res = selection_aware_bootstrap(
+        loans, _grid_2x2(), [MASK_SAFE, MASK_ALL], ["v0", "v1"], threshold=0.1,
+        multiplier=1.0, n_bootstraps=200, indicator=HRI_H6,
+    )  # fmt: skip
+    assert res is not None
+    expected_all = 100.0 * loans["h_num_h6"].sum() / loans["h_den_h6"].sum()  # no multiplier; NaN = no event
+    assert res.candidate_risk_orig[0] == 0.0  # the safe mask has exposure and no event: 0%, not NaN
+    assert np.isclose(res.candidate_risk_orig[1], expected_all)
+    assert expected_all > 0.1 and res.original_selected_index == 0  # the HRI pair, not b2, rejects (2,2)
+    # on the b2 pair the same loans show no risk at all, so everything is accepted
+    b2 = selection_aware_bootstrap(
+        loans, _grid_2x2(), [MASK_SAFE, MASK_ALL], ["v0", "v1"], threshold=0.1, n_bootstraps=50
+    )
+    assert b2.original_selected_index == 1
+
+
+def test_hri_indicator_without_hri_columns_returns_none():
+    from src.core.risk_indicators import HRI_H6
+
+    res = selection_aware_bootstrap(
+        _booked_loans(), _grid_2x2(), [MASK_SAFE, MASK_ALL], ["v0", "v1"], threshold=1.0, indicator=HRI_H6
+    )
+    assert res is None  # no h_num_h6/h_den_h6: nothing to resample, never a b2 number under an HRI label
+
+
+def test_hri_indicator_resamples_the_rejected_demand_on_the_hri_pair():
+    from src.core.risk_indicators import HRI_H6
+
+    rep_cells = pd.DataFrame(
+        {"v0": [2], "v1": [2], "oa_amt_h0_rep": [5000.0], "h_num_h6_rep": [400.0], "h_den_h6_rep": [5000.0],
+         "todu_30ever_h6_rep": [0.0], "todu_amt_pile_h6_rep": [5000.0]}
+    )  # fmt: skip
+    rejected = pd.DataFrame({"v0": [2] * 30, "v1": [2] * 30, "oa_amt_h0": [100.0] * 30})
+    kwargs = dict(grid=_grid_2x2(), pareto_masks=[MASK_SAFE, MASK_ALL], variables=["v0", "v1"], threshold=0.1,
+                  multiplier=1.0, n_bootstraps=50, indicator=HRI_H6)  # fmt: skip
+    without = selection_aware_bootstrap(_hri_loans(), **kwargs)
+    with_rep = selection_aware_bootstrap(_hri_loans(), rejected_loans=rejected, rep_cells=rep_cells, **kwargs)
+    assert with_rep.candidate_risk_orig[1] > without.candidate_risk_orig[1]  # 8% modelled HRI on the swap-in
+    assert with_rep.candidate_production_orig[1] == without.candidate_production_orig[1] + 5000.0
+
+
+def test_scenario_bootstrap_follows_the_selected_indicator():
+    from types import SimpleNamespace
+
+    from src.core.risk_indicators import B2_H6, HRI_H6
+    from src.pipeline.scenarios import _selection_bootstrap_basis
+
+    b2_settings = SimpleNamespace(risk_indicator="b2_ever_h6", selected_indicator=B2_H6, multiplier=7.0)
+    hri_settings = SimpleNamespace(risk_indicator="hri_h6", selected_indicator=HRI_H6, multiplier=7.0)
+    assert _selection_bootstrap_basis(b2_settings, "b2-shrinkage", "hri-shrinkage") == (B2_H6, 7.0, "b2-shrinkage")
+    assert _selection_bootstrap_basis(hri_settings, "b2-shrinkage", "hri-shrinkage") == (HRI_H6, 1.0, "hri-shrinkage")
