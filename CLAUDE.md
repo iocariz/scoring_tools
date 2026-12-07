@@ -73,11 +73,14 @@ uv run python run_backtest.py -s no_premium_cd --holdout-start 2025-06-01 --hold
 # Writes under `--output`: `backtest_<segment><suffix>.csv` (+ `_calibration.csv`), `backtest_consolidated<suffix>.csv`, `backtest_summary<suffix>.md`
 
 # Reproducibility check — golden headline numbers (M5)
-uv run python run_reproducibility.py -s no_premium_cd                       # re-derive + compare to committed reference
-uv run python run_reproducibility.py -s no_premium_cd --update-reference    # (re)establish the committed reference
-uv run python run_reproducibility.py -s no_premium_cd --model-path <dir>    # reuse a trained model (faster)
-uv run python run_reproducibility.py -s no_premium_cd --risk-tol-pp 0.02 --prod-tol-pct 0.5
+uv run python run_reproducibility.py -s direct-known-no_premium-cd --config reports/validation/reference/direct-known-no_premium-cd_config.toml                       # re-derive + compare to committed reference
+uv run python run_reproducibility.py -s direct-known-no_premium-cd --config reports/validation/reference/direct-known-no_premium-cd_config.toml --update-reference    # (re)establish the committed reference
+uv run python run_reproducibility.py -s direct-known-no_premium-cd --config reports/validation/reference/direct-known-no_premium-cd_config.toml --model-path <dir>    # reuse a trained model (faster)
+uv run python run_reproducibility.py -s direct-known-no_premium-cd --config reports/validation/reference/direct-known-no_premium-cd_config.toml --risk-tol-pp 0.02 --prod-tol-pct 0.5
 # PASS iff headline (risk/production/cells/accepted-set) reproduces within tolerance AND data SHA-256 matches the reference
+# Reference re-pinned 2026-12-07 on the 2026-12 extract (`direct-known-no_premium-cd`: 1.0934% / €41.04M / 87 cells, standalone run at config.toml's
+# 1.1% target with its own model and shrinkage k=25 — NOT the batch figure, which uses segments.toml's 1.3% and the shared model).
+# The June reference (`no_premium_cd_*`, data `demanda_direct_out.sas7bdat`) is retired: its data file is no longer in data/.
 
 # Policy registry + champion/challenger comparison (phase 1)
 uv run python run_policy_registry.py --register                       # freeze each segment's base policy into the registry
