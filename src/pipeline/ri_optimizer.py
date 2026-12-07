@@ -58,9 +58,11 @@ def run_ri_optimizer_phase(
     segment = settings.segment_filter
     logger.info(f"[{segment}] Running reject inference parameter optimization...")
 
-    # The trials must walk the final run's path: its indicator, its target, and the HRI
-    # numerator uplifted whenever the HRI model pair filled it (audit 2026-10-31 F4).
-    has_hri_pair = "hri_inference" in risk_inference
+    # The trials share the final run's indicator, target and reject-inference treatment: the HRI
+    # numerator is uplifted whenever the HRI model pair filled it (audit 2026-10-31 F4). As in b2,
+    # they still solve on raw booked cells (no thin-cell shrinkage) and without the segment's
+    # pins / swap-in caps: the search ranks parameters by calibration, the solve only gates feasibility.
+    has_hri_pair = risk_inference.get("hri_inference") is not None and risk_inference.get("hri_den_model") is not None
     if settings.risk_indicator == "hri_h6" and not has_hri_pair:
         logger.error(
             f"[{segment}] RI optimizer skipped: the run optimises HRI but carries no HRI model pair, "

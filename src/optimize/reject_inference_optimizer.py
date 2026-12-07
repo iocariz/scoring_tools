@@ -170,6 +170,9 @@ def _compute_calibration_error(
         logger.debug("RI calibration: no valid cells with target_risk > 0; returning inf")
         return np.inf
 
+    if num_col != "todu_30ever_h6":
+        # A sparse numerator leaves few cells with a positive target: say how many carry the score.
+        logger.debug(f"RI calibration on {num_col}: {int(mask.sum())} of {len(df)} cells with a positive booked rate.")
     weights = df.loc[mask, den_col]
     total_weight = weights.sum()
     if total_weight == 0:

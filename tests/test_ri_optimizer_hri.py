@@ -93,8 +93,29 @@ class TestTrial:
         with pytest.raises(ValueError, match="h_num_h6"):
             evaluate_ri_params(_inputs(indicators=b2_only), 0.5, 3.0, 1.0)
 
+    def test_cells_without_an_hri_event_leave_the_calibration_finite(self):
+        """Sparse numerator: most booked cells have no event, so no positive target to score."""
+        sparse = _inputs()
+        booked = sparse.booked_summary.copy()
+        booked.loc[booked.index[2:], "h_num_h6_boo"] = 0.0
+        res = evaluate_ri_params(_inputs(booked_summary=booked), 0.5, 3.0, 100.0)
+        assert np.isfinite(res["calibration_error"]) and res["feasible"]
+        none = booked.assign(h_num_h6_boo=0.0)
+        assert evaluate_ri_params(_inputs(booked_summary=none), 0.5, 3.0, 100.0)["calibration_error"] == np.inf
+
 
 class TestSearch:
+    def test_no_feasible_trial_gives_no_parameters(self):
+        results, best = run_reject_inference_optimization(_inputs(), risk_target=1e-6, uplift_steps=2, max_mult_steps=2)
+        assert best == {} and (results["hri_h6"] == 0.0).all() and not results["feasible"].any()
+
+    def test_optuna_search_carries_the_hri(self):
+        pytest.importorskip("optuna")
+        from src.optimize.reject_inference_optimizer import run_reject_inference_optimization_optuna
+
+        results, best = run_reject_inference_optimization_optuna(_inputs(), risk_target=3.0, n_trials=4)
+        assert best["risk_indicator"] == "hri_h6" and "hri_h6" in results.columns
+
     def test_best_params_carry_the_hri(self):
         results, best = run_reject_inference_optimization(_inputs(), risk_target=3.0, uplift_steps=3, max_mult_steps=2)
         assert best["risk_indicator"] == "hri_h6" and best["hri_h6"] <= 3.0 + 1e-6
@@ -154,13 +175,14 @@ class TestPhase:
 
     def test_hri_run_searches_on_the_hri_basis(self, monkeypatch, tmp_path):
         best, seen = self._run(monkeypatch, tmp_path, {"hri_inference": {}, "hri_den_model": object()}, **HRI_SETTINGS)
+        assert self._run(monkeypatch, tmp_path, {"hri_inference": {}, "hri_den_model": None}, **HRI_SETTINGS)[0] is None
         assert best is not None
         assert seen["risk_target"] == 0.95
         assert seen["inputs"].indicator is HRI_H6 and seen["inputs"].apply_hri_multiplier is True
         assert seen["inputs"].multiplier == 7  # the b2 multiplier, for the b2 shown beside
 
     def test_b2_run_is_untouched_even_with_an_hri_model(self, monkeypatch, tmp_path):
-        _, seen = self._run(monkeypatch, tmp_path, {"hri_inference": {}}, optimum_risk=1.1)
+        _, seen = self._run(monkeypatch, tmp_path, {"hri_inference": {}, "hri_den_model": object()}, optimum_risk=1.1)
         assert seen["inputs"].indicator is B2_H6 and seen["risk_target"] == 1.1
         # The final run uplifts the HRI numerator whenever the pair exists: the trials mirror it.
         assert seen["inputs"].apply_hri_multiplier is True
