@@ -102,3 +102,30 @@ class TestPhase:
             assert inputs.booked_summary_calibration["todu_30ever_h6_boo"].iloc[0] == 1.0
         # Each split is shrunk with its own loans: 7 training months, 3 held out.
         assert seen["shrink_calls"] == [(7, 25.0), (3, 25.0)]
+
+    def test_a_shrinkage_failure_does_not_stop_the_segment(self, monkeypatch, tmp_path):
+        """The phase is optional: it reports and returns no parameters, the configured ones stay."""
+        from loguru import logger
+
+        def boom(*args, **kwargs):
+            raise ValueError("cells and loans do not join")
+
+        settings = make_settings(run_ri_optimizer=True, reject_inference_method="parceling",
+                                 ri_validation_split=1.0, booked_risk_shrinkage_strength=25.0)  # fmt: skip
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr("src.model.inference_optimized.compute_pre_reject_inference_data",
+                            lambda **kw: (pd.DataFrame({"x": [1]}), pd.DataFrame({"y": [2]})))  # fmt: skip
+        monkeypatch.setattr("src.optimize.reject_inference.compute_acceptance_rates", lambda *a, **kw: pd.DataFrame())
+        monkeypatch.setattr("src.model.booked_shrinkage.shrink_booked_summary", boom)
+        frame = pd.DataFrame({"mis_date": pd.to_datetime(["2024-01-01"])})
+        errors: list[str] = []
+        sink = logger.add(lambda m: errors.append(str(m)), level="ERROR")
+        try:
+            best = ri_optimizer_module.run_ri_optimizer_phase(
+                data_booked=frame, data_demand=frame, risk_inference={}, reg_todu_amt_pile=None, stress_factor=1.0,
+                tasa_fin=1.0, settings=settings, annual_coef=1.0, output=OutputPaths(base_dir=tmp_path),
+            )  # fmt: skip
+        finally:
+            logger.remove(sink)
+        assert best is None
+        assert any("cells and loans do not join" in e for e in errors)

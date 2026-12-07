@@ -77,7 +77,12 @@ def run_ri_optimizer_phase(
 
     def solve_and_calibration_frames(booked_summary: pd.DataFrame, booked_loans: pd.DataFrame) -> dict:
         """Booked cells for the solve (shrunk as in the final run) and, apart, the raw ones the
-        calibration target is built from."""
+        calibration target is built from.
+
+        A split is shrunk with ITS loans (counts, calibration of the prior, numerator kept), where
+        the final run uses the whole period: a close analogue of the final surface, not the same
+        one. It only reaches feasibility and the production tie-break.
+        """
         if shrinkage_strength <= 0:
             return {"booked_summary": booked_summary}
         from src.model.booked_shrinkage import shrink_booked_summary
