@@ -258,10 +258,17 @@ class TestConfidenceIntervalOnTheShrunkBasis:
 
     def test_scenarios_pass_the_shrinkage_to_both_bootstraps(self):
         import inspect
+        from types import SimpleNamespace
 
+        from src.core.risk_indicators import B2_H6
         from src.pipeline import scenarios
 
-        assert inspect.getsource(scenarios.run_scenario_analysis).count("shrinkage=shrinkage") == 2
+        source = inspect.getsource(scenarios.run_scenario_analysis)
+        assert source.count("shrinkage=shrinkage") == 1  # the fixed-mask interval of the b2 column
+        # the selection-aware one takes the selected indicator's shrinkage: the b2 one in a b2 run
+        assert source.count("shrinkage=sel_shrinkage") == 1
+        b2_run = SimpleNamespace(risk_indicator="b2_ever_h6", selected_indicator=B2_H6, multiplier=7.0)
+        assert scenarios._selection_bootstrap_basis(b2_run, "b2", "hri")[2] == "b2"
 
     def test_unresampled_loans_reproduce_the_headline_numerators(self):
         """The interval is only 'on the same basis' if the bootstrap, fed the original loans,

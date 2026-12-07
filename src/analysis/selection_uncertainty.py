@@ -38,6 +38,7 @@ import pandas as pd
 from loguru import logger
 
 from src.core.constants import DEFAULT_N_BOOTSTRAPS, DEFAULT_RISK_MULTIPLIER
+from src.core.risk_indicators import B2_H6, RiskIndicator
 
 if TYPE_CHECKING:
     from src.optimize.optimization_utils import CellGrid
@@ -122,8 +123,14 @@ def selection_aware_bootstrap(
     confidence_level: float = 0.95,
     random_state: int | None = 42,
     shrinkage: object | None = None,
+    indicator: RiskIndicator = B2_H6,
 ) -> SelectionBootstrapResult | None:
     """Bootstrap the optimized headline INCLUDING the selection step.
+
+    *indicator* is the outcome pair the selection runs on (default b2). Pass the run's selected
+    indicator with its own *multiplier*, *threshold* and *shrinkage*: an HRI-optimised run re-selects
+    on ``h_num_h6``/``h_den_h6`` (sparse numerator: a missing value is 'no event'), not on b2. The
+    result keeps its ``risk_*`` names whatever the indicator.
 
     *shrinkage* (a ``CellShrinkage`` over *grid*) re-applies the run's booked-risk shrinkage to
     every replicate's cell sums, so re-selection happens on the surface the optimiser read.
@@ -132,6 +139,10 @@ def selection_aware_bootstrap(
     booked rows mapping into the grid) — callers degrade gracefully.
     """
     if not pareto_masks or data_booked.empty:
+        return None
+    missing = [c for c in (indicator.num_col, indicator.den_col) if c not in data_booked.columns]
+    if missing:
+        logger.warning(f"selection_aware_bootstrap: booked loans carry no {missing} ({indicator.key}) — skipping.")
         return None
 
     n_cells = grid.n_cells
@@ -156,11 +167,12 @@ def selection_aware_bootstrap(
     # JOINTLY (audit F1 / #41 rule): a loan with a partial H6 outcome contributes to
     # neither the numerator nor the denominator — production still counts it.
     loan_oa = np.nan_to_num(data_booked[prod_col].to_numpy(float)[in_grid])
-    _num_raw = data_booked["todu_30ever_h6"].to_numpy(float)[in_grid]
-    _den_raw = data_booked["todu_amt_pile_h6"].to_numpy(float)[in_grid]
-    _complete = ~np.isnan(_num_raw) & ~np.isnan(_den_raw)
-    loan_num = np.where(_complete, _num_raw, 0.0)
-    loan_den = np.where(_complete, _den_raw, 0.0)
+    # The completeness rule is the indicator's own (b2: both present; HRI: exposure present, a
+    # missing numerator is 'no event') — the same rule as the aggregation and the fixed-mask bootstrap.
+    loan_num, loan_den, _complete = indicator.outcome_sums(
+        data_booked[indicator.num_col].to_numpy(float)[in_grid],
+        data_booked[indicator.den_col].to_numpy(float)[in_grid],
+    )
     loan_complete = _complete.astype(float)
     n_loans = len(loan_cell)
 
@@ -179,9 +191,23 @@ def selection_aware_bootstrap(
         and not rep_cells.empty
         and "oa_amt_h0_rep" in rep_cells.columns
     )
+    rep_pair = (f"{indicator.num_col}_rep", f"{indicator.den_col}_rep")
+    if has_rep and indicator is not B2_H6 and not set(rep_pair) <= set(rep_cells.columns):
+        # The rejected demand would add production to every looser mask and no risk: the
+        # re-selection would favour them. No number rather than a biased one.
+        logger.warning(
+            f"selection_aware_bootstrap: the rejected demand carries no {list(rep_pair)} — its {indicator.key} "
+            "is unknown, so re-selection cannot be simulated. Skipping."
+        )
+        return None
     if has_rep:
         cell_pos_all = _loans_to_cells(rep_cells, variables, grid.cell_index)
-        for arr, col in ((rep_oa, "oa_amt_h0_rep"), (rep_num, "todu_30ever_h6_rep"), (rep_den, "todu_amt_pile_h6_rep")):
+        rep_columns = (
+            (rep_oa, "oa_amt_h0_rep"),
+            (rep_num, f"{indicator.num_col}_rep"),
+            (rep_den, f"{indicator.den_col}_rep"),
+        )
+        for arr, col in rep_columns:
             if col in rep_cells.columns:
                 vals = np.nan_to_num(rep_cells[col].to_numpy(float))
                 ok = cell_pos_all >= 0

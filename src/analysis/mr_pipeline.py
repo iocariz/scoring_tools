@@ -1527,6 +1527,100 @@ def _write_mr_visualization(
         logger.info(f"MR per-slice visualization saved to {output_plot_path_mr}")
 
 
+#: Below this many booked MR loans with a matured HRI the interval is not shown: a handful of
+#: loans without an event resamples to [0, 0], which reads as certainty.
+MR_HRI_MIN_MATURED_LOANS = 30
+
+
+def mr_hri_interval(
+    data_demand_mr: pd.DataFrame,
+    rep_cells: pd.DataFrame,
+    mask: np.ndarray | None,
+    grid: object | None,
+    variables: list[str],
+    n_bootstraps: int | None = None,
+    annual_coef: float = 1.0,
+) -> dict:
+    """Bootstrap interval of the HRI of the MR policy on the MR cohort: ``hri_ci_lower/upper/basis``.
+
+    Same rule as the main period, on the later loans: the booked loans of the accepted cells are
+    resampled (raw outcomes — the MR period is never shrunk), and the modelled HRI of the rejected
+    demand enters only when *rep_cells* carries it (an HRI-optimised run). Empty when the cohort has
+    no HRI, fewer than ``MR_HRI_MIN_MATURED_LOANS`` matured loans, a degenerate (zero-width)
+    result or no policy to apply; a failure is logged and never stops the period — the interval
+    decorates a figure, it decides nothing.
+
+    It is a FIXED-MASK interval: the loans vary, the accepted cells do not. That is the whole
+    uncertainty for a frozen policy (HRI mode, fixed cutoffs, ``mr_reoptimize_cutoffs = false``);
+    when the MR mask was re-optimised on this same cohort it leaves the re-selection out and
+    under-covers.
+    """
+    from src.analysis import bootstrap
+    from src.core.constants import DEFAULT_N_BOOTSTRAPS, Columns, RejectReason
+    from src.core.risk_indicators import HRI_H6, hri_available
+
+    if mask is None or grid is None or Columns.STATUS_NAME not in data_demand_mr.columns:
+        return {}
+    booked = data_demand_mr[data_demand_mr[Columns.STATUS_NAME] == StatusName.BOOKED.value]
+    if booked.empty or not hri_available(booked):
+        return {}
+    n_matured = int(booked[HRI_H6.den_col].notna().sum())
+    if n_matured < MR_HRI_MIN_MATURED_LOANS:
+        logger.debug(f"MR HRI CI skipped: {n_matured} booked loan(s) with a matured HRI.")
+        return {}
+    rejected = None
+    if Columns.REJECT_REASON in data_demand_mr.columns:
+        rejected = data_demand_mr[
+            (data_demand_mr[Columns.STATUS_NAME] == StatusName.REJECTED.value)
+            & (data_demand_mr[Columns.REJECT_REASON] == RejectReason.SCORE.value)
+        ]
+    rep_den = f"{HRI_H6.den_col}_rep"
+    if (rejected is None or rejected.empty) and rep_den in rep_cells.columns and rep_cells[rep_den].sum() > 0:
+        logger.warning(
+            "MR HRI CI: the MR cells carry a modelled HRI for the rejected demand but the score-rejected loans "
+            "cannot be identified (no reject_reason in keep_vars?) — the interval covers the booked loans only, "
+            "the MR HRI it decorates includes the swap-in."
+        )
+    try:
+        ci = bootstrap.calculate_bootstrap_intervals(
+            data_booked=booked,
+            variables=list(variables),
+            multiplier=HRI_H6.multiplier(),
+            n_bootstraps=n_bootstraps or DEFAULT_N_BOOTSTRAPS,
+            annual_coef=annual_coef,
+            mask=mask,
+            grid=grid,
+            rejected_loans=rejected,
+            rep_cells=rep_cells,
+            indicator=HRI_H6,
+        )
+    except Exception:
+        logger.warning(
+            "MR HRI confidence interval could not be computed — the MR HRI is shown without one.", exc_info=True
+        )
+        return {}
+    if not ci["risk_ci_upper"] > ci["risk_ci_lower"]:  # no event among the accepted loans (or NaN)
+        logger.debug("MR HRI CI skipped: zero-width interval (no HRI event among the accepted loans).")
+        return {}
+    return {
+        "hri_ci_lower": ci["risk_ci_lower"],
+        "hri_ci_upper": ci["risk_ci_upper"],
+        "hri_ci_basis": ci["risk_ci_basis"],
+    }
+
+
+def _with_hri_interval(summary_table: pd.DataFrame, hri_ci: dict) -> pd.DataFrame:
+    """*summary_table* with the HRI interval on its 'Optimum selected' row (a copy; unchanged
+    without an interval, so a b2-only table keeps its layout)."""
+    if not hri_ci:
+        return summary_table
+    out = summary_table.assign(hri_ci_lower=np.nan, hri_ci_upper=np.nan, hri_ci_basis=None)
+    optimum = out["Metric"] == "Optimum selected"
+    for column, value in hri_ci.items():
+        out.loc[optimum, column] = value
+    return out
+
+
 def _write_mr_summary_table(
     *,
     data_demand_mr: pd.DataFrame,
@@ -1538,6 +1632,7 @@ def _write_mr_summary_table(
     audit_mr_df: pd.DataFrame | None,
     file_suffix: str,
     output: OutputPaths,
+    annual_coef: float = 1.0,
 ) -> None:
     """Build and persist the MR Risk Production Summary Table + MR optimal-solution CSV.
 
@@ -1601,6 +1696,20 @@ def _write_mr_summary_table(
         logger.debug(f"MR optimal solution saved to {mr_opt_path}")
 
     if mr_summary_table is not None:
+        hri_ci = mr_hri_interval(
+            data_demand_mr,
+            data_summary_desagregado_mr,
+            mask,
+            grid,
+            VARIABLES,
+            n_bootstraps=getattr(settings, "n_bootstraps", None),
+            annual_coef=annual_coef,
+        )
+        if hri_ci:
+            logger.info(
+                f"MR HRI CI: [{hri_ci['hri_ci_lower']:.4f}, {hri_ci['hri_ci_upper']:.4f}]% ({hri_ci['hri_ci_basis']})"
+            )
+        mr_summary_table = _with_hri_interval(mr_summary_table, hri_ci)
         mr_summary_path = output.mr_risk_production_summary_csv(file_suffix)
         mr_summary_table.to_csv(mr_summary_path, index=False)
         logger.info(f"MR Risk Production Summary Table saved to {mr_summary_path}")
@@ -2946,6 +3055,7 @@ def process_mr_period(
             audit_mr_df=audit_mr_df,
             file_suffix=file_suffix,
             output=output,
+            annual_coef=annual_coef,
         )
 
         # --- Calculate PSI/CSI Stability Metrics (demand basis) ---

@@ -200,17 +200,34 @@ def check_ri_hri_mismatch() -> dict:
     )
     trial_hnum = float(captured[0]["h_num_h6_rep"].iloc[0])
     deployed_hnum = float(runtime["h_num_h6"].iloc[0])
-    assert deployed_hnum > trial_hnum  # the trial path itself is unchanged...
-    try:  # ...so the combination is now refused at config validation (fix for F4)
-        PreprocessingSettings(**_base_settings(), **_HRI, run_ri_optimizer=True)
-        refused = False
-    except ValueError:
-        refused = True
-    assert refused
+    assert deployed_hnum > trial_hnum  # a b2-basis trial still leaves the HRI numerator alone...
+    # ...and since 2026-12-07 an HRI run's trials walk the runtime path (uplifted HRI numerator,
+    # MILP + calibration on the HRI pair), so the combination is accepted instead of refused.
+    from src.core.risk_indicators import HRI_H6
+
+    hri_inputs = OptimizerInputs(
+        booked, rep, rates, 1.0, ["x", "y"], indicators, multiplier=7.0, indicator=HRI_H6, apply_hri_multiplier=True
+    )
+    solved_on = []
+
+    def capture_hri(grid, *args, **kwargs):
+        captured.append(grid.cell_data.copy())
+        solved_on.append((args[2], kwargs.get("risk_num_col"), kwargs.get("risk_den_col")))
+        return np.ones(grid.n_cells, dtype=int)
+
+    with patch("src.optimize.reject_inference_optimizer.milp_solve_cutoffs", side_effect=capture_hri):
+        evaluate_ri_params(hri_inputs, 1.0, 5.0, 2.0)
+    hri_trial_hnum = float(captured[-1]["h_num_h6_rep"].iloc[0])
+    assert hri_trial_hnum == deployed_hnum
+    assert solved_on == [(1.0, "h_num_h6", "h_den_h6")]
+    accepted = PreprocessingSettings(**_base_settings(), **_HRI, run_ri_optimizer=True).run_ri_optimizer
+    assert accepted
     return {
-        "trial_rejected_hri_numerator": trial_hnum,
+        "b2_trial_rejected_hri_numerator": trial_hnum,
+        "hri_trial_rejected_hri_numerator": hri_trial_hnum,
         "runtime_rejected_hri_numerator": deployed_hnum,
-        "hri_with_ri_optimizer_refused": refused,
+        "hri_trial_solved_on": list(solved_on[0]),
+        "hri_with_ri_optimizer_accepted": bool(accepted),
     }
 
 

@@ -5654,6 +5654,7 @@ def export_consolidated_excel(
                     f"{tr_mr.get('optimum_hri_pct', 0):.2f}%",
                     delta_str=f"{mr_hri_d:+.2f} pp",
                     delta_positive=mr_hri_d <= 0,
+                    ci_str=_ci_pct(tr_mr, "hri_ci_lower", "hri_ci_upper"),
                 )
                 for c in range(5, 9):
                     for r in (hri_row, hri_row + 1):

@@ -32,24 +32,28 @@ After a run, under `output/<segment>/data/`:
 ## 4. Reproduce + check (the repeatable artifact)
 ```bash
 # Re-derive the headline for a segment and compare to the committed golden reference (within tolerance):
-uv run python run_reproducibility.py -s no_premium_cd \
-  --config reports/validation/reference/no_premium_cd_config.toml
+uv run python run_reproducibility.py -s direct-known-no_premium-cd \
+  --config reports/validation/reference/direct-known-no_premium-cd_config.toml
 
 #  → PASS: headline reproduces within tolerance AND data SHA-256 matches the reference.
 #  → FAIL: prints the reasons (risk/production drift, cell-count/accepted-set change, or DATA SNAPSHOT CHANGED).
 ```
-> **Config for `no_premium_cd`.** The repo's root `config.toml` now targets the ecom portfolio (segments `new`/`known`),
-> so it no longer contains `no_premium_cd`. The golden reference is pinned to the committed standalone config
-> `reports/validation/reference/no_premium_cd_config.toml` (direct-channel data, `reject_inference_method="parceling"`,
-> `use_mr_outcomes=true`) — pass it via `--config` for both the check and any re-establishment.
+> **Config for `direct-known-no_premium-cd` (re-pinned 2026-12-07).** The golden reference is pinned to the committed standalone config
+> `reports/validation/reference/direct-known-no_premium-cd_config.toml` — a copy of the root `config.toml` of that day (data
+> `data/out_cutoffs_direct.sas7bdat`, window 2024-08 → 2025-07, `booked_risk_shrinkage_strength = 25`) — so a later change
+> to the root config does not silently move it. Pass it via `--config` for both the check and any re-establishment. The
+> segment name is resolved to its `segment_filter` through `segments.toml`.
+>
+> The previous reference (`no_premium_cd_headline.json` + `no_premium_cd_config.toml`, June 2026) is **retired** and kept
+> only as a record: its data file (`data/demanda_direct_out.sas7bdat`) is no longer available, so it cannot be re-run.
 Tolerances default to risk ±0.01pp and production ±0.1%; override with `--risk-tol-pp` / `--prod-tol-pct`. A full
 end-to-end re-run retrains the model (deterministic, seeded); pass `--model-path <dir>` to reuse a trained model and
 reproduce only preprocessing→optimization (faster).
 
 To (re)establish the reference from a trusted run (e.g. after an intentional, signed-off change):
 ```bash
-uv run python run_reproducibility.py -s no_premium_cd \
-  --config reports/validation/reference/no_premium_cd_config.toml --update-reference
+uv run python run_reproducibility.py -s direct-known-no_premium-cd \
+  --config reports/validation/reference/direct-known-no_premium-cd_config.toml --update-reference
 ```
 
 > **Note — standalone vs production.** `run_reproducibility.py` reproduces a **standalone** run (`config.toml` +
