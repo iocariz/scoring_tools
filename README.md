@@ -390,7 +390,7 @@ Key points:
 
 - `optimum_risk` (b2 units, ×7 multiplier) and `optimum_hri` (plain ratio) are **separate fields on different scales** — never reuse one as the other. `risk_step` and `--resimulate` targets follow the *selected* indicator's units.
 - In hri mode the MILP constraint, Pareto ordering and scenario selection run on `hri_h6`; an HRI model pair (rate + denominator) trains alongside the b2 models to fill repesca cells, and reject-inference uplift + stress apply to `h_num_h6` exactly as they do to the b2 numerator. Both indicators stay reported.
-- Hard guardrails (never silent degradation): missing `h_*` columns → load error; `--model-path`/`--reuse-models` refused; `run_ri_optimizer = true` refused at config validation (its trials evaluate RI parameters on the b2 basis); the MR period keeps the frozen main mask; b2-basis bootstrap/selection CIs are skipped with a warning (HRI has no CI yet).
+- Hard guardrails (never silent degradation): missing `h_*` columns → load error; `--model-path`/`--reuse-models` refused; `run_ri_optimizer = true` is supported since 2026-12-07 (its trials solve and calibrate on the HRI pair, as the final run does); the MR period keeps the frozen main mask; b2-basis bootstrap/selection CIs are skipped with a warning (HRI has no CI yet).
 - Governance: the knob and target are recorded in run lineage and the workbook's assumptions registry; flipping `risk_indicator` changes cutoffs and requires validation like any Expert toggle.
 
 ### N-Dimensional Binning
