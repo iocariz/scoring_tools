@@ -102,6 +102,18 @@ class TestOwnerPack:
         assert "b2 ceiling" in allocation_constraint_narrative(result, None)
 
 
+def _warnings(call) -> list[str]:
+    from loguru import logger
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        call()
+    finally:
+        logger.remove(sink)
+    return messages
+
+
 def _segment(tmp_path, name: str, indicator: str | None) -> None:
     seg = tmp_path / name
     seg.mkdir()
@@ -130,12 +142,23 @@ class TestIndicatorOfTheRuns:
         with pytest.raises(AllocationIndicatorError, match="a.*hri_h6|hri_h6.*a"):
             resolve_allocation_indicator([tmp_path / "a", tmp_path / "b"], "auto")
 
-    def test_an_explicit_indicator_must_match_every_run(self, tmp_path):
+    def test_an_explicit_indicator_is_a_deliberate_override(self, tmp_path):
         _segment(tmp_path, "a", "hri_h6")
         _segment(tmp_path, "b", "b2_ever_h6")
-        with pytest.raises(AllocationIndicatorError, match="b"):
-            resolve_allocation_indicator([tmp_path / "a", tmp_path / "b"], "hri_h6")
-        assert resolve_allocation_indicator([tmp_path / "a"], "hri_h6") == "hri_h6"
+        messages = _warnings(lambda: resolve_allocation_indicator([tmp_path / "a", tmp_path / "b"], "b2_ever_h6"))
+        assert any("'a': 'hri_h6'" in m and "by request" in m for m in messages)
+        assert not _warnings(lambda: resolve_allocation_indicator([tmp_path / "a"], "hri_h6"))
+
+    def test_a_run_without_saved_config_is_assumed_b2_and_said(self, tmp_path):
+        _segment(tmp_path, "single", None)
+        messages = _warnings(lambda: resolve_allocation_indicator([tmp_path / "single"], "auto"))
+        assert any("No config_segment.toml" in m for m in messages)
+        assert resolve_allocation_indicator([tmp_path / "single"], "hri_h6") == "hri_h6"  # the way out
+
+    def test_an_unknown_indicator_in_a_config_is_a_clear_error(self, tmp_path):
+        _segment(tmp_path, "x", "HRI_H6")
+        with pytest.raises(AllocationIndicatorError, match="HRI_H6"):
+            resolve_allocation_indicator([tmp_path / "x"], "auto")
 
 
 class TestCli:
@@ -160,6 +183,19 @@ class TestCli:
         chosen = pd.read_csv(out)
         assert (chosen["hri_h6"] * chosen["oa_amt_h0"]).sum() / chosen["oa_amt_h0"].sum() <= 1.1
         assert "HRI" in (tmp_path / "alloc_allocation_narrative.md").read_text()
+
+    def test_every_target_of_a_what_if_pack_is_in_hri_units(self, tmp_path, monkeypatch):
+        self._run(tmp_path, monkeypatch, {"a": "hri_h6", "b": "hri_h6"}, "--what-if", "0.9,1.3")
+        table = pd.read_csv(tmp_path / "alloc_policy_cutoff_table.csv")
+        assert (table["risk_indicator"] == "hri_h6").all() and table["target_risk_pct"].nunique() == 3
+        frontier_hri = {0.5, 1.0, 1.5}  # the b2 of the same points is 1.5 / 1.0 / 0.5: check per target
+        loosest = table[table["target_risk_pct"] == 1.3].groupby("segment")["risk_pct"].first()
+        assert set(loosest) <= frontier_hri and loosest.mean() <= 1.3 < 1.5
+        assert (pd.read_csv(tmp_path / "alloc_what_if.csv")["risk_indicator"] == "hri_h6").all()
+
+    def test_a_mixed_portfolio_can_be_forced_onto_one_indicator(self, tmp_path, monkeypatch):
+        out = self._run(tmp_path, monkeypatch, {"a": "hri_h6", "b": "b2_ever_h6"}, "--risk-indicator", "b2_ever_h6")
+        assert out.exists()
 
     def test_a_mixed_portfolio_writes_nothing(self, tmp_path, monkeypatch):
         out = self._run(tmp_path, monkeypatch, {"a": "hri_h6", "b": "b2_ever_h6"})

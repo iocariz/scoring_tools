@@ -177,7 +177,8 @@ def main():
         default="auto",
         help=(
             "Indicator the target and the segment risk bounds are read on. auto (default) = the one the "
-            "segments were optimised on; segments optimised on different indicators are refused."
+            "segments were optimised on, refused when they differ. Naming one forces it, with a warning for "
+            "the segments optimised on another (their frontiers are not ordered on it)."
         ),
     )
 
@@ -301,6 +302,7 @@ def main():
                     result.segment_details,
                     scenario=args.scenario,
                     target_risk_pct=t,
+                    risk_indicator=result.risk_indicator,
                 )
             )
             narrative_blocks.append(f"### Target {t:.4f}%\n\n")

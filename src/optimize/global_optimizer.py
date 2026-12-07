@@ -58,31 +58,44 @@ def segment_risk_indicator(segment_dir: Path) -> str:
         cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise AllocationIndicatorError(f"Cannot read {cfg_path}: {exc}") from exc
-    return str(cfg.get("preprocessing", cfg).get("risk_indicator", DEFAULT_ALLOCATION_INDICATOR))
+    indicator = str(cfg.get("preprocessing", cfg).get("risk_indicator", DEFAULT_ALLOCATION_INDICATOR))
+    if indicator not in ALLOCATION_EXPOSURE_COLS:
+        raise AllocationIndicatorError(
+            f"{cfg_path} sets risk_indicator={indicator!r}; allocation knows {sorted(ALLOCATION_EXPOSURE_COLS)}."
+        )
+    return indicator
 
 
 def resolve_allocation_indicator(segment_dirs: list[Path], requested: str = "auto") -> str:
     """The indicator to allocate on, checked against every run.
 
     A frontier is Pareto-ordered in the indicator its run optimised, and only that run models the
-    indicator on the rejected demand — so each segment must have been optimised on the allocation's
-    indicator. ``"auto"`` takes the runs' common indicator; a mixed portfolio has no common target
-    and is refused, as is an explicit indicator some run was not optimised on.
+    indicator on the rejected demand. ``"auto"`` therefore takes the runs' common indicator and
+    refuses a mixed portfolio (no common target). Naming an indicator forces it — a deliberate
+    choice — with a warning listing the segments optimised on another.
     """
     by_segment = {Path(d).name: segment_risk_indicator(d) for d in segment_dirs}
+    without_config = sorted(Path(d).name for d in segment_dirs if not (Path(d) / "config_segment.toml").exists())
+    if without_config:
+        logger.warning(
+            f"No config_segment.toml for {without_config}: assumed optimised on {DEFAULT_ALLOCATION_INDICATOR}. "
+            "Pass --risk-indicator if that is wrong (a single-segment main.py run saves no such file)."
+        )
     found = sorted(set(by_segment.values()))
     if requested == "auto":
         if len(found) > 1:
             raise AllocationIndicatorError(
                 f"The segments were optimised on different risk indicators ({by_segment}): one global target "
-                "cannot be read in two units. Allocate each group separately (--data-dir with one group) or "
-                "re-run the segments on a common indicator."
+                "cannot be read in two units. Re-run them on a common indicator, or force one with "
+                "--risk-indicator (the other segments' frontiers are not ordered on it)."
             )
         return found[0] if found else DEFAULT_ALLOCATION_INDICATOR
-    other = {seg: ind for seg, ind in by_segment.items() if ind != requested}
+    other = {seg: ind for seg, ind in by_segment.items() if ind != requested and seg not in without_config}
     if other:
-        raise AllocationIndicatorError(
-            f"Allocation on {requested} needs every segment optimised on it; these were not: {other}."
+        logger.warning(
+            f"Allocating on {requested} by request, but these segments were optimised on another indicator: "
+            f"{other}. Their frontiers are not ordered on {requested} and the result does not reflect their "
+            "policy basis — interpret with care."
         )
     return requested
 
