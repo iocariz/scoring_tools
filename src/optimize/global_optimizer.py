@@ -9,8 +9,10 @@ Two methods are available:
 - "greedy": Hill-climbing heuristic — fast but approximate
 """
 
+import tomllib
 import warnings
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -37,6 +39,67 @@ class SegmentConstraints:
         return (self.min_risk or 0.0, self.max_risk or float("inf"))
 
 
+#: Indicators an allocation can run on → the exposure column of their portfolio-consistent rate.
+ALLOCATION_EXPOSURE_COLS = {"b2_ever_h6": "todu_amt_pile_h6", "hri_h6": "h_den_h6"}
+DEFAULT_ALLOCATION_INDICATOR = "b2_ever_h6"
+
+
+class AllocationIndicatorError(ValueError):
+    """The runs to allocate were not optimised on the indicator the allocation would use."""
+
+
+def segment_risk_indicator(segment_dir: Path) -> str:
+    """Indicator a completed segment run was optimised on, from its saved ``config_segment.toml``
+    (b2 when the file or the setting is absent: runs older than the setting)."""
+    cfg_path = Path(segment_dir) / "config_segment.toml"
+    if not cfg_path.exists():
+        return DEFAULT_ALLOCATION_INDICATOR
+    try:
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise AllocationIndicatorError(f"Cannot read {cfg_path}: {exc}") from exc
+    indicator = str(cfg.get("preprocessing", cfg).get("risk_indicator", DEFAULT_ALLOCATION_INDICATOR))
+    if indicator not in ALLOCATION_EXPOSURE_COLS:
+        raise AllocationIndicatorError(
+            f"{cfg_path} sets risk_indicator={indicator!r}; allocation knows {sorted(ALLOCATION_EXPOSURE_COLS)}."
+        )
+    return indicator
+
+
+def resolve_allocation_indicator(segment_dirs: list[Path], requested: str = "auto") -> str:
+    """The indicator to allocate on, checked against every run.
+
+    A frontier is Pareto-ordered in the indicator its run optimised, and only that run models the
+    indicator on the rejected demand. ``"auto"`` therefore takes the runs' common indicator and
+    refuses a mixed portfolio (no common target). Naming an indicator forces it — a deliberate
+    choice — with a warning listing the segments optimised on another.
+    """
+    by_segment = {Path(d).name: segment_risk_indicator(d) for d in segment_dirs}
+    without_config = sorted(Path(d).name for d in segment_dirs if not (Path(d) / "config_segment.toml").exists())
+    if without_config:
+        logger.warning(
+            f"No config_segment.toml for {without_config}: assumed optimised on {DEFAULT_ALLOCATION_INDICATOR}. "
+            "Pass --risk-indicator if that is wrong (a single-segment main.py run saves no such file)."
+        )
+    found = sorted(set(by_segment.values()))
+    if requested == "auto":
+        if len(found) > 1:
+            raise AllocationIndicatorError(
+                f"The segments were optimised on different risk indicators ({by_segment}): one global target "
+                "cannot be read in two units. Re-run them on a common indicator, or force one with "
+                "--risk-indicator (the other segments' frontiers are not ordered on it)."
+            )
+        return found[0] if found else DEFAULT_ALLOCATION_INDICATOR
+    other = {seg: ind for seg, ind in by_segment.items() if ind != requested and seg not in without_config}
+    if other:
+        logger.warning(
+            f"Allocating on {requested} by request, but these segments were optimised on another indicator: "
+            f"{other}. Their frontiers are not ordered on {requested} and the result does not reflect their "
+            "policy basis — interpret with care."
+        )
+    return requested
+
+
 @dataclass
 class AllocationResult:
     global_risk: float
@@ -53,6 +116,8 @@ class AllocationResult:
     # bad-rate, reported alongside the production-weighted `global_risk` that the MILP optimizes
     # (audit #14). None when exposure (todu_amt_pile_h6) is absent from the loaded frontier.
     portfolio_bad_rate: float | None = None
+    #: The indicator `global_risk`, `target` and every segment risk are expressed in.
+    risk_indicator: str = "b2_ever_h6"
 
     def to_dataframe(self) -> pd.DataFrame:
         """Return a DataFrame with allocation summary and swap details per segment."""
@@ -63,9 +128,9 @@ class AllocationResult:
             "oa_amt_h0_boo",
             "oa_amt_h0_rep",
             "oa_amt_h0_cut",
-            "b2_ever_h6_boo",
-            "b2_ever_h6_rep",
-            "b2_ever_h6_cut",
+            f"{self.risk_indicator}_boo",
+            f"{self.risk_indicator}_rep",
+            f"{self.risk_indicator}_cut",
         ]
         rows = []
         for seg, metrics in self.segment_metrics.items():
@@ -101,6 +166,8 @@ class AllocationResult:
         lines.append("=" * 90)
         lines.append("GLOBAL ALLOCATION RESULTS")
         lines.append("=" * 90)
+        if self.risk_indicator != "b2_ever_h6":
+            lines.append(f"Risk indicator:    {self.risk_indicator}")
         lines.append(f"Global Risk:       {self.global_risk:.4f}% (production-weighted — the optimized ceiling)")
         if self.portfolio_bad_rate is not None:
             lines.append(f"Portfolio bad-rate:{self.portfolio_bad_rate:.4f}% (exposure-weighted — reference only)")
@@ -176,7 +243,7 @@ def _check_allocation_feasible(
     return reasons
 
 
-def _exposure_weighted_bad_rate(segment_details: dict[str, dict]) -> float | None:
+def _exposure_weighted_bad_rate(segment_details: dict[str, dict], risk_col: str = "b2_ever_h6") -> float | None:
     """Exposure-weighted portfolio bad-rate of a decoded allocation (audit #14).
 
     Returns ``Σ b2·exposure / Σ exposure`` over the chosen frontier rows (exposure =
@@ -184,33 +251,43 @@ def _exposure_weighted_bad_rate(segment_details: dict[str, dict]) -> float | Non
     the production-weighted ``global_risk`` that the MILP optimizes. Returns ``None`` if any chosen
     row lacks the exposure column or total exposure is non-positive (e.g. an older frontier CSV).
     """
+    exposure_col = ALLOCATION_EXPOSURE_COLS[risk_col]
     num = 0.0
     exp = 0.0
     for d in segment_details.values():
-        if "todu_amt_pile_h6" not in d or "b2_ever_h6" not in d:
+        if exposure_col not in d or risk_col not in d:
             return None
-        e = float(d["todu_amt_pile_h6"])
-        num += float(d["b2_ever_h6"]) * e
+        e = float(d[exposure_col])
+        num += float(d[risk_col]) * e
         exp += e
     return num / exp if exp > 0 else None
 
 
 class GlobalAllocator:
-    def __init__(self):
+    def __init__(self, risk_indicator: str = DEFAULT_ALLOCATION_INDICATOR):
+        """*risk_indicator* names the frontier column the target and every risk bound are read on
+        (``b2_ever_h6`` or ``hri_h6``): one allocation, one indicator, one unit."""
+        if risk_indicator not in ALLOCATION_EXPOSURE_COLS:
+            raise ValueError(
+                f"risk_indicator must be one of {sorted(ALLOCATION_EXPOSURE_COLS)}, got {risk_indicator!r}"
+            )
+        self.risk_indicator = risk_indicator
+        self.risk_col = risk_indicator
         self.frontiers: dict[str, pd.DataFrame] = {}
 
     def load_frontier(self, segment_name: str, frontier_df: pd.DataFrame):
         """
         Load an efficient frontier for a segment.
-        Expected columns: ['sol_fac', 'b2_ever_h6', 'oa_amt_h0']
+        Expected columns: ['sol_fac', <risk indicator>, 'oa_amt_h0']
 
         Dominated points (higher risk without higher production) are pruned.
         """
-        required_cols = ["sol_fac", "b2_ever_h6", "oa_amt_h0"]
+        required_cols = ["sol_fac", self.risk_col, "oa_amt_h0"]
         if not all(col in frontier_df.columns for col in required_cols):
             raise ValueError(f"Frontier for {segment_name} missing required columns: {required_cols}")
 
-        finite_mask = np.isfinite(frontier_df["b2_ever_h6"]) & np.isfinite(frontier_df["oa_amt_h0"])
+        frontier_df = frontier_df.assign(**{self.risk_col: pd.to_numeric(frontier_df[self.risk_col], errors="coerce")})
+        finite_mask = np.isfinite(frontier_df[self.risk_col]) & np.isfinite(frontier_df["oa_amt_h0"])
         if not finite_mask.all():
             n_bad = int((~finite_mask).sum())
             logger.warning(f"Frontier for {segment_name}: dropping {n_bad} row(s) with non-finite risk/production")
@@ -223,11 +300,13 @@ class GlobalAllocator:
             logger.warning(
                 f"Frontier for {segment_name}: found {dup_count} duplicate sol_fac value(s); keeping lowest-risk rows"
             )
-            frontier_df = frontier_df.sort_values(["sol_fac", "b2_ever_h6", "oa_amt_h0"], ascending=[True, True, False])
+            frontier_df = frontier_df.sort_values(
+                ["sol_fac", self.risk_col, "oa_amt_h0"], ascending=[True, True, False]
+            )
             frontier_df = frontier_df.drop_duplicates(subset=["sol_fac"], keep="first")
 
         # Sort by risk ascending
-        sorted_df = frontier_df.sort_values("b2_ever_h6").reset_index(drop=True)
+        sorted_df = frontier_df.sort_values(self.risk_col).reset_index(drop=True)
 
         # Prune dominated points: keep only strictly increasing production. Uses the canonical
         # Pareto sweep shared with optimization_utils.trace_pareto_frontier (audit #13) so the
@@ -408,7 +487,7 @@ class GlobalAllocator:
             df = self.frontiers[seg]
             off = var_offset[seg]
             k = len(df)
-            coeffs = df["oa_amt_h0"].values * (df["b2_ever_h6"].values - global_risk_target)
+            coeffs = df["oa_amt_h0"].values * (df[self.risk_col].values - global_risk_target)
             ub_rows.extend([0] * k)
             ub_cols.extend(range(off, off + k))
             ub_data.extend(coeffs.tolist())
@@ -428,7 +507,7 @@ class GlobalAllocator:
 
                 # Min risk: -Σ r[s,j]*x[s,j] ≤ -min_r
                 if sc.min_risk is not None:
-                    risks = df["b2_ever_h6"].values
+                    risks = df[self.risk_col].values
                     ub_rows.extend([row_idx] * k)
                     ub_cols.extend(range(off, off + k))
                     ub_data.extend((-risks).tolist())
@@ -438,7 +517,7 @@ class GlobalAllocator:
 
                 # Max risk: Σ r[s,j]*x[s,j] ≤ max_r
                 if sc.max_risk is not None:
-                    risks = df["b2_ever_h6"].values
+                    risks = df[self.risk_col].values
                     ub_rows.extend([row_idx] * k)
                     ub_cols.extend(range(off, off + k))
                     ub_data.extend(risks.tolist())
@@ -515,7 +594,7 @@ class GlobalAllocator:
 
             allocations[seg] = int(row["sol_fac"])
             prod = row["oa_amt_h0"]
-            risk = row["b2_ever_h6"]
+            risk = row[self.risk_col]
             segment_metrics[seg] = {"risk": risk, "production": prod}
             segment_details[seg] = row.to_dict()
             total_prod += prod
@@ -556,7 +635,8 @@ class GlobalAllocator:
             target=global_risk_target,
             segment_details=segment_details,
             binding_constraints=binding,
-            portfolio_bad_rate=_exposure_weighted_bad_rate(segment_details),
+            portfolio_bad_rate=_exposure_weighted_bad_rate(segment_details, self.risk_col),
+            risk_indicator=self.risk_indicator,
         )
 
     # ------------------------------------------------------------------
@@ -608,7 +688,7 @@ class GlobalAllocator:
                 # Apply min_risk constraints
                 if sc.min_risk is not None:
                     df = self.frontiers[seg]
-                    valid_idx = df[df["b2_ever_h6"] >= sc.min_risk].index
+                    valid_idx = df[df[self.risk_col] >= sc.min_risk].index
                     if not valid_idx.empty:
                         current_indices[seg] = valid_idx[0]
                     else:
@@ -623,7 +703,7 @@ class GlobalAllocator:
                         candidate = max(current_indices[seg], valid_idx[0])
                         # Check that min_production doesn't force a max_risk violation
                         if sc.max_risk is not None:
-                            candidate_risk = df.loc[candidate, "b2_ever_h6"]
+                            candidate_risk = df.loc[candidate, self.risk_col]
                             if candidate_risk > sc.max_risk:
                                 logger.warning(
                                     f"Segment {seg}: min_production={sc.min_production} "
@@ -640,7 +720,7 @@ class GlobalAllocator:
                         )
                         # Respect max_risk even in fallback
                         if sc.max_risk is not None:
-                            valid_risk = df[df["b2_ever_h6"] <= sc.max_risk]
+                            valid_risk = df[df[self.risk_col] <= sc.max_risk]
                             if not valid_risk.empty:
                                 current_indices[seg] = valid_risk.index[-1]
                             else:
@@ -665,7 +745,7 @@ class GlobalAllocator:
             for seg, idx in current_indices.items():
                 row = self.frontiers[seg].iloc[idx]
                 prod = row["oa_amt_h0"]
-                risk = row["b2_ever_h6"]
+                risk = row[self.risk_col]
 
                 total_production += prod
                 weighted_risk_num += risk * prod
@@ -699,15 +779,15 @@ class GlobalAllocator:
 
                 # Check max_risk constraint per segment
                 if constraints and seg in constraints and constraints[seg].max_risk is not None:
-                    if next_row["b2_ever_h6"] > constraints[seg].max_risk:
+                    if next_row[self.risk_col] > constraints[seg].max_risk:
                         continue
 
                 # Calculate deltas
                 curr_row = df.iloc[idx]
                 delta_p = next_row["oa_amt_h0"] - curr_row["oa_amt_h0"]
 
-                risk_mass_next = next_row["b2_ever_h6"] * next_row["oa_amt_h0"]
-                risk_mass_curr = curr_row["b2_ever_h6"] * curr_row["oa_amt_h0"]
+                risk_mass_next = next_row[self.risk_col] * next_row["oa_amt_h0"]
+                risk_mass_curr = curr_row[self.risk_col] * curr_row["oa_amt_h0"]
                 delta_risk_mass = risk_mass_next - risk_mass_curr
 
                 if delta_p > 1e-9:
@@ -772,10 +852,10 @@ class GlobalAllocator:
         for seg, idx in current_indices.items():
             row = self.frontiers[seg].iloc[idx]
             allocations[seg] = int(row["sol_fac"])
-            segment_metrics[seg] = {"risk": row["b2_ever_h6"], "production": row["oa_amt_h0"]}
+            segment_metrics[seg] = {"risk": row[self.risk_col], "production": row["oa_amt_h0"]}
             segment_details[seg] = row.to_dict()
             final_total_prod += row["oa_amt_h0"]
-            final_risk_num += row["b2_ever_h6"] * row["oa_amt_h0"]
+            final_risk_num += row[self.risk_col] * row["oa_amt_h0"]
 
         final_global_risk = final_risk_num / final_total_prod if final_total_prod > 0 else 0.0
 
@@ -837,5 +917,6 @@ class GlobalAllocator:
             binding_constraints=binding_heuristic,
             feasible=not greedy_violations,
             message="; ".join(greedy_violations),
-            portfolio_bad_rate=_exposure_weighted_bad_rate(segment_details),
+            portfolio_bad_rate=_exposure_weighted_bad_rate(segment_details, self.risk_col),
+            risk_indicator=self.risk_indicator,
         )

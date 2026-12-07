@@ -61,6 +61,7 @@ def policy_cutoff_table_from_allocation(
     target_risk_pct: float | None = None,
     var0_label: str = "score_bin_axis_0",
     var1_label: str = "max_accepted_bin_axis_1",
+    risk_indicator: str = "b2_ever_h6",
 ) -> pd.DataFrame:
     """
     Build a long-form policy/cutoff table from selected efficient-frontier rows.
@@ -88,7 +89,7 @@ def policy_cutoff_table_from_allocation(
     for segment in sorted(segment_details):
         row = segment_details[segment]
         sol = int(row.get("sol_fac", -1))
-        risk = float(row.get("b2_ever_h6", np.nan))
+        risk = float(row.get(risk_indicator, np.nan))
         prod = float(row.get("oa_amt_h0", np.nan))
 
         swap_in = row.get("acct_booked_h0_rep")
@@ -172,7 +173,10 @@ def policy_cutoff_table_from_allocation(
 
     if not rows:
         return pd.DataFrame()
-    return pd.DataFrame(rows)
+    table = pd.DataFrame(rows)
+    if risk_indicator != "b2_ever_h6":  # risk_pct is then in that indicator's units: say so
+        table.insert(table.columns.get_loc("risk_pct"), "risk_indicator", risk_indicator)
+    return table
 
 
 def policy_cutoff_table_to_markdown(df: pd.DataFrame, max_rows: int = 80) -> str:
@@ -217,7 +221,7 @@ def allocation_constraint_narrative(
     tgt = result.target
     if tgt is not None:
         lines.append(
-            f"- **Risk target (input):** {tgt:.4f}% (production-weighted portfolio b2 ceiling used by the MILP/greedy solver)."
+            f"- **Risk target (input):** {tgt:.4f}% (production-weighted portfolio {_indicator_label(result)} ceiling used by the MILP/greedy solver)."
         )
     lines.append(
         f"- **Achieved global risk (production-weighted — the optimized ceiling):** {result.global_risk:.4f}% "
@@ -330,6 +334,7 @@ def write_portfolio_owner_pack(
         result.segment_details,
         scenario=scenario,
         target_risk_pct=result.target,
+        risk_indicator=getattr(result, "risk_indicator", "b2_ever_h6"),
     )
     policy_path = out_dir / f"{stem}_policy_cutoff_table.csv"
     policy_df.to_csv(policy_path, index=False)
@@ -343,6 +348,10 @@ def write_portfolio_owner_pack(
     narrative_path.write_text(narrative + "\n", encoding="utf-8")
 
     return policy_path, narrative_path
+
+
+def _indicator_label(result: AllocationResult) -> str:
+    return {"b2_ever_h6": "b2", "hri_h6": "HRI"}.get(getattr(result, "risk_indicator", "b2_ever_h6"), "risk")
 
 
 def what_if_dataframe_row(
@@ -359,7 +368,9 @@ def what_if_dataframe_row(
     """
     if feasible is None:
         feasible = bool(getattr(result, "feasible", True))
+    indicator = getattr(result, "risk_indicator", "b2_ever_h6")
     return {
+        **({"risk_indicator": indicator} if indicator != "b2_ever_h6" else {}),
         "target_risk_pct": target_risk_pct,
         "achieved_global_risk_pct": result.global_risk,
         "global_production_eur": result.global_production,
