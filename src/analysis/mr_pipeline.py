@@ -1527,6 +1527,11 @@ def _write_mr_visualization(
         logger.info(f"MR per-slice visualization saved to {output_plot_path_mr}")
 
 
+#: Below this many booked MR loans with a matured HRI the interval is not shown: a handful of
+#: loans without an event resamples to [0, 0], which reads as certainty.
+MR_HRI_MIN_MATURED_LOANS = 30
+
+
 def mr_hri_interval(
     data_demand_mr: pd.DataFrame,
     rep_cells: pd.DataFrame,
@@ -1541,8 +1546,14 @@ def mr_hri_interval(
     Same rule as the main period, on the later loans: the booked loans of the accepted cells are
     resampled (raw outcomes — the MR period is never shrunk), and the modelled HRI of the rejected
     demand enters only when *rep_cells* carries it (an HRI-optimised run). Empty when the cohort has
-    no HRI, no matured HRI exposure or no policy to apply; a failure is logged and never stops the
-    period — the interval decorates a figure, it decides nothing.
+    no HRI, fewer than ``MR_HRI_MIN_MATURED_LOANS`` matured loans, a degenerate (zero-width)
+    result or no policy to apply; a failure is logged and never stops the period — the interval
+    decorates a figure, it decides nothing.
+
+    It is a FIXED-MASK interval: the loans vary, the accepted cells do not. That is the whole
+    uncertainty for a frozen policy (HRI mode, fixed cutoffs, ``mr_reoptimize_cutoffs = false``);
+    when the MR mask was re-optimised on this same cohort it leaves the re-selection out and
+    under-covers.
     """
     from src.analysis import bootstrap
     from src.core.constants import DEFAULT_N_BOOTSTRAPS, Columns, RejectReason
@@ -1551,7 +1562,11 @@ def mr_hri_interval(
     if mask is None or grid is None or Columns.STATUS_NAME not in data_demand_mr.columns:
         return {}
     booked = data_demand_mr[data_demand_mr[Columns.STATUS_NAME] == StatusName.BOOKED.value]
-    if booked.empty or not hri_available(booked) or not booked[HRI_H6.den_col].notna().any():
+    if booked.empty or not hri_available(booked):
+        return {}
+    n_matured = int(booked[HRI_H6.den_col].notna().sum())
+    if n_matured < MR_HRI_MIN_MATURED_LOANS:
+        logger.debug(f"MR HRI CI skipped: {n_matured} booked loan(s) with a matured HRI.")
         return {}
     rejected = None
     if Columns.REJECT_REASON in data_demand_mr.columns:
@@ -1559,6 +1574,13 @@ def mr_hri_interval(
             (data_demand_mr[Columns.STATUS_NAME] == StatusName.REJECTED.value)
             & (data_demand_mr[Columns.REJECT_REASON] == RejectReason.SCORE.value)
         ]
+    rep_den = f"{HRI_H6.den_col}_rep"
+    if (rejected is None or rejected.empty) and rep_den in rep_cells.columns and rep_cells[rep_den].sum() > 0:
+        logger.warning(
+            "MR HRI CI: the MR cells carry a modelled HRI for the rejected demand but the score-rejected loans "
+            "cannot be identified (no reject_reason in keep_vars?) — the interval covers the booked loans only, "
+            "the MR HRI it decorates includes the swap-in."
+        )
     try:
         ci = bootstrap.calculate_bootstrap_intervals(
             data_booked=booked,
@@ -1576,6 +1598,9 @@ def mr_hri_interval(
         logger.warning(
             "MR HRI confidence interval could not be computed — the MR HRI is shown without one.", exc_info=True
         )
+        return {}
+    if not ci["risk_ci_upper"] > ci["risk_ci_lower"]:  # no event among the accepted loans (or NaN)
+        logger.debug("MR HRI CI skipped: zero-width interval (no HRI event among the accepted loans).")
         return {}
     return {
         "hri_ci_lower": ci["risk_ci_lower"],

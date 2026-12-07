@@ -380,3 +380,69 @@ class TestMrPeriod:
         assert pd.isna(out.loc[0, "hri_ci_lower"]) and out.loc[0, "hri_ci_basis"] is None
         assert "hri_ci_lower" not in table.columns  # the input table is not modified
         assert list(_with_hri_interval(table, {}).columns) == ["Metric", "HRI (%)"]  # b2-only layout untouched
+
+    def test_too_few_matured_loans_or_no_event_show_no_interval(self):
+        """Three matured loans without an event resample to [0, 0]: certainty the data do not hold."""
+        from src.analysis.mr_pipeline import MR_HRI_MIN_MATURED_LOANS, mr_hri_interval
+
+        loans = _loans()
+        grid, mask = _grid_and_mask(loans)
+        few = loans.copy()
+        few.loc[few.index[MR_HRI_MIN_MATURED_LOANS - 1 :], ["h_num_h6", "h_den_h6"]] = np.nan
+        assert mr_hri_interval(self._demand(few), pd.DataFrame(), mask, grid, VARIABLES, n_bootstraps=50) == {}
+        no_event = loans.assign(h_num_h6=np.nan)
+        assert mr_hri_interval(self._demand(no_event), pd.DataFrame(), mask, grid, VARIABLES, n_bootstraps=50) == {}
+
+    def test_warns_when_the_swap_in_cannot_be_resampled(self, caplog):
+        from loguru import logger
+
+        from src.analysis.mr_pipeline import mr_hri_interval
+
+        loans = _loans(seed=7)
+        grid, mask = _grid_and_mask(loans)
+        rep_cells = pd.DataFrame(
+            {"v0": [1], "v1": [1], "oa_amt_h0_rep": [4e4], "h_num_h6_rep": [2e3], "h_den_h6_rep": [4e4]}
+        )
+        messages = []
+        sink = logger.add(messages.append, level="WARNING")
+        try:
+            ci = mr_hri_interval(
+                self._demand(loans).drop(columns="reject_reason"), rep_cells, mask, grid, VARIABLES, n_bootstraps=50
+            )
+        finally:
+            logger.remove(sink)
+        assert ci["hri_ci_basis"] == "booked_realized"
+        assert any("booked loans only" in str(m) for m in messages)
+
+    def test_summary_table_on_disk_carries_the_interval(self, tmp_path):
+        """Through `_write_mr_summary_table`: same mask, same cells, annual coefficient included."""
+        from types import SimpleNamespace
+
+        from src.analysis.mr_pipeline import _write_mr_summary_table
+        from src.core.config import OutputPaths
+
+        loans = _loans(seed=7)
+        demand = self._demand(loans)
+        booked_cells = loans.groupby(VARIABLES, as_index=False)[
+            ["oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6", "h_num_h6", "h_den_h6"]
+        ].sum()
+        indicators = ["oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6", "h_num_h6", "h_den_h6"]
+        cells = booked_cells.assign(
+            **{f"{c}_boo": booked_cells[c] for c in indicators}, **{f"{c}_rep": 0.0 for c in indicators}
+        )
+        grid = CellGrid.from_summary(cells, VARIABLES)
+        mask = np.array([1 if combo[0] == 1 else 0 for combo in grid.cell_index])
+        output = OutputPaths(base_dir=tmp_path)
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+        settings = SimpleNamespace(
+            variables=VARIABLES, inv_vars=[], multiplier=7.0, multiplier_h3=None, baseline_mode=False, n_bootstraps=100
+        )
+        _write_mr_summary_table(
+            data_demand_mr=demand, data_summary_desagregado_mr=cells, optimal_solution_df=pd.DataFrame({"sol_fac": [0]}),
+            settings=settings, mask=mask, grid=grid, audit_mr_df=None, file_suffix="", output=output,
+        )  # fmt: skip
+        table = pd.read_csv(output.mr_risk_production_summary_csv(""))
+        optimum = table[table["Metric"] == "Optimum selected"].iloc[0]
+        assert optimum["hri_ci_lower"] < optimum["HRI (%)"] < optimum["hri_ci_upper"]
+        assert optimum["HRI (%)"] == pytest.approx(_accepted_hri(loans), abs=1e-3)
+        assert table.loc[table["Metric"] != "Optimum selected", "hri_ci_lower"].isna().all()
