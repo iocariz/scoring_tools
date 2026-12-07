@@ -11,8 +11,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
-from src.constants import Columns, StatusName
-from src.plots import (
+from src.core.constants import Columns, StatusName
+from src.report.plots import (
     plot_bin_threshold_diagnostic,
     plot_precision_recall_curve,
     plot_risk_vs_production,
@@ -31,6 +31,64 @@ def cleanup_matplotlib():
     """Close all matplotlib figures after each test to prevent memory leaks."""
     yield
     plt.close("all")
+
+
+# =============================================================================
+# TestSelectionFeasibility — the infeasible-threshold flag (audit)
+# =============================================================================
+
+
+class TestSelectionFeasibility:
+    """_get_selected_solution_row sets _selection_feasible: False only when NO Pareto point
+    meets optimum_risk (min-risk fallback). Tested surgically (the method reads just 3 attrs)."""
+
+    def _viz(self, optimum_risk, target_sol_fac=None):
+        from src.report.plots import RiskProductionVisualizer
+
+        viz = RiskProductionVisualizer.__new__(RiskProductionVisualizer)
+        viz.target_sol_fac = target_sol_fac
+        viz.optimum_risk = optimum_risk
+        viz.data_summary = pd.DataFrame({"b2_ever_h6": [2.0, 3.0], "oa_amt_h0": [100.0, 200.0], "sol_fac": [0, 1]})
+        viz._selection_feasible = True
+        return viz
+
+    def test_feasible_when_a_point_meets_target(self):
+        viz = self._viz(optimum_risk=2.5)  # 2.0 <= 2.5
+        viz._get_selected_solution_row()
+        assert viz._selection_feasible is True
+
+    def test_infeasible_when_no_point_meets_target(self):
+        viz = self._viz(optimum_risk=1.0)  # min b2 is 2.0 > 1.0 -> fallback
+        viz._get_selected_solution_row()
+        assert viz._selection_feasible is False
+
+    def test_locked_sol_fac_is_always_feasible(self):
+        # A deliberately locked frontier point is not a target-optimization -> feasible.
+        viz = self._viz(optimum_risk=1.0, target_sol_fac=1)
+        viz._get_selected_solution_row()
+        assert viz._selection_feasible is True
+
+
+class TestPlot3dSurfaceAxis:
+    def test_bin_zero_not_clipped(self):
+        from sklearn.linear_model import LinearRegression
+
+        from src.model.inference_optimized import plot_3d_surface
+
+        rng = np.random.RandomState(0)
+        df = pd.DataFrame(
+            {
+                "var0": rng.randint(0, 5, 80),  # includes bin 0
+                "var1": rng.randint(0, 5, 80),
+                "target": rng.rand(80),
+            }
+        )
+        model = LinearRegression().fit(df[["var0", "var1"]], df["target"])
+        fig = plot_3d_surface(model, df, df.head(15), ["var0", "var1"], "target", ["var0", "var1"])
+        assert fig is not None
+        # Axis must start at the actual min bin (0), not the old hard-coded 1.
+        assert fig.layout.scene.xaxis.range[0] == 0
+        assert fig.layout.scene.yaxis.range[0] == 0
 
 
 # =============================================================================

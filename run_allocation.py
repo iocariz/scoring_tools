@@ -25,6 +25,7 @@ Usage:
     uv run python run_allocation.py --target 1.0 --method greedy
     uv run python run_allocation.py --target 1.0 --production-floor 50000
     uv run python run_allocation.py --target 1.0 --lock seg_a:3 --lock seg_b:1
+    uv run python run_allocation.py --target 0.95 --risk-indicator hri_h6   # segments optimised on HRI
 """
 
 import argparse
@@ -38,8 +39,13 @@ from loguru import logger
 # Ensure src is in path
 sys.path.append(".")
 
-from src.global_optimizer import GlobalAllocator, SegmentConstraints
-from src.portfolio_owner import (
+from src.optimize.global_optimizer import (
+    AllocationIndicatorError,
+    GlobalAllocator,
+    SegmentConstraints,
+    resolve_allocation_indicator,
+)
+from src.optimize.portfolio_owner import (
     allocation_constraint_narrative,
     policy_cutoff_table_from_allocation,
     what_if_dataframe_row,
@@ -85,6 +91,30 @@ def _parse_target_list(target: float | None, what_if: str | None) -> list[float]
             if val not in targets:
                 targets.append(val)
     return targets
+
+
+def _discover_segment_frontiers(output_base: Path, scenario: str) -> list[tuple[str, Path]]:
+    """Resolve which efficient-frontier CSVs to load, as an ordered ``(name, path)`` list.
+
+    Prefers the multi-segment (batch) layout over the single-segment layout so a directory that
+    has BOTH (a top-level ``data/`` AND per-segment subdirs) doesn't double-count the root as an
+    extra 'segment' — the old code ran both blocks unconditionally and summed the root frontier on
+    top of the real segments.
+
+    - Multi-segment (batch): ``<output_base>/<segment>/data/efficient_frontier_<scenario>.csv``
+    - Single-segment (fallback only): ``<output_base>/data/efficient_frontier_<scenario>.csv``
+    """
+    found: list[tuple[str, Path]] = []
+    for segment_dir in sorted(p for p in output_base.iterdir() if p.is_dir()):
+        fp = segment_dir / "data" / f"efficient_frontier_{scenario}.csv"
+        if fp.exists():
+            found.append((segment_dir.name, fp))
+    if found:
+        return found
+    single = output_base / "data" / f"efficient_frontier_{scenario}.csv"
+    if single.exists():
+        return [(output_base.name, single)]
+    return []
 
 
 def main():
@@ -141,13 +171,22 @@ def main():
         help="Lock a segment to a specific sol_fac (repeatable, e.g. --lock seg_a:3)",
     )
 
+    parser.add_argument(
+        "--risk-indicator",
+        choices=["auto", "b2_ever_h6", "hri_h6"],
+        default="auto",
+        help=(
+            "Indicator the target and the segment risk bounds are read on. auto (default) = the one the "
+            "segments were optimised on, refused when they differ. Naming one forces it, with a warning for "
+            "the segments optimised on another (their frontiers are not ordered on it)."
+        ),
+    )
+
     args = parser.parse_args()
 
     targets = _parse_target_list(args.target, args.what_if)
     if not targets:
         parser.error("Provide at least one risk target via --target and/or --what-if")
-
-    allocator = GlobalAllocator()
 
     output_base = Path(args.data_dir)
     if not output_base.exists():
@@ -156,29 +195,28 @@ def main():
 
     segments_found = []
 
-    # 1) Single-segment layout: <data-dir>/data/efficient_frontier_<scenario>.csv
-    single_frontier = output_base / "data" / f"efficient_frontier_{args.scenario}.csv"
-    if single_frontier.exists():
-        logger.info(f"Loading frontier for {output_base.name} from {single_frontier}")
-        try:
-            df = pd.read_csv(single_frontier)
-            allocator.load_frontier(output_base.name, df)
-            segments_found.append(output_base.name)
-        except Exception as e:
-            logger.error(f"Failed to load {single_frontier}: {e}")
+    # Multi-segment (batch) layout preferred; single-segment as a fallback — never both, so a
+    # directory with both layouts isn't double-counted.
+    frontiers = _discover_segment_frontiers(output_base, args.scenario)
+    try:
+        # <segment>/data/efficient_frontier_*.csv → the run's config sits two levels up.
+        risk_indicator = resolve_allocation_indicator([fp.parent.parent for _, fp in frontiers], args.risk_indicator)
+    except AllocationIndicatorError as e:
+        logger.error(f"{e} Nothing was allocated.")
+        return
+    allocator = GlobalAllocator(risk_indicator=risk_indicator)
+    if risk_indicator != "b2_ever_h6":
+        logger.warning(
+            f"Allocating on {risk_indicator}: the target(s) and any min_risk/max_risk in the segments config are "
+            f"read in {risk_indicator} units, not b2."
+        )
 
-    # 2) Multi-segment layout: <data-dir>/<segment>/data/efficient_frontier_<scenario>.csv
-    for segment_dir in output_base.iterdir():
-        if not segment_dir.is_dir():
-            continue
-        frontier_path = segment_dir / "data" / f"efficient_frontier_{args.scenario}.csv"
-        if not frontier_path.exists():
-            continue
-        logger.info(f"Loading frontier for {segment_dir.name} from {frontier_path}")
+    for name, frontier_path in frontiers:
+        logger.info(f"Loading frontier for {name} from {frontier_path}")
         try:
             df = pd.read_csv(frontier_path)
-            allocator.load_frontier(segment_dir.name, df)
-            segments_found.append(segment_dir.name)
+            allocator.load_frontier(name, df)
+            segments_found.append(name)
         except Exception as e:
             logger.error(f"Failed to load {frontier_path}: {e}")
 
@@ -264,6 +302,7 @@ def main():
                     result.segment_details,
                     scenario=args.scenario,
                     target_risk_pct=t,
+                    risk_indicator=result.risk_indicator,
                 )
             )
             narrative_blocks.append(f"### Target {t:.4f}%\n\n")

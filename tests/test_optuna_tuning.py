@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from src.optuna_tuning import tune_tree_models
+from src.model.optuna_tuning import tune_tree_models
 
 
 def test_tune_tree_models_runs_without_crashing():
@@ -70,8 +70,8 @@ def _per_loan_linear_data(seed=0):
 def test_tune_linear_models_hurdle_per_loan_flag():
     """include_hurdle=True offers the per-loan hurdle (and it trains without crashing on per-loan
     rows); include_hurdle=False omits it entirely (audit #6)."""
-    from src.inference_optimized import _generate_regression_variables
-    from src.optuna_tuning import tune_linear_models
+    from src.model.inference_optimized import _generate_regression_variables
+    from src.model.optuna_tuning import tune_linear_models
 
     df = _per_loan_linear_data()
     variables = ["var0", "var1"]
@@ -115,8 +115,8 @@ def test_selection_metric_reports_real_cv_se():
     """Audit #7: candidate rows are scored by fresh-seed k-fold CV, so CV Std RMSE is a real
     standard error (> 0), not the degenerate 0.0 of the old single shared holdout — this is what
     lets the downstream 1-SE rule form a proper band instead of collapsing to argmin."""
-    from src.inference_optimized import _generate_regression_variables
-    from src.optuna_tuning import tune_linear_models
+    from src.model.inference_optimized import _generate_regression_variables
+    from src.model.optuna_tuning import tune_linear_models
 
     df = _per_loan_linear_data()
     variables = ["var0", "var1"]
@@ -141,21 +141,25 @@ def test_selection_metric_reports_real_cv_se():
     assert (results_df["CV Std RMSE"] > 0).any()  # real k-fold SE, not the all-zero holdout placeholder
 
 
-def test_val_fold_outlier_stats_come_from_train_fold(monkeypatch):
-    """Audit #32a: the validation fold must be outlier-filtered with TRAIN-fold
-    stats — the old call sites omitted outlier_stats, so process_dataset
-    computed median/MAD from the val fold's own target and silently dropped
-    exactly the riskiest validation bins from scoring."""
-    import src.inference_optimized as io_mod
+def test_val_fold_scored_on_realized_target_not_winsorized(monkeypatch):
+    """Audit #5 (endpoint of #32a): the validation fold is scored on the REALIZED
+    target — process_dataset is called with z_threshold=0 for val (no winsorization),
+    so the riskiest val bins keep their true value instead of being clipped, which
+    otherwise biases model selection toward under-prediction. The TRAIN fold stays
+    winsorized at the configured z_threshold (#56) to bound the fitted surface."""
+    import src.model.optuna_tuning as tuning_mod
 
-    real_process_dataset = io_mod.process_dataset
-    calls = []
+    real_process_dataset = tuning_mod.process_dataset
+    z_args = []
 
     def recording_process_dataset(*args, **kwargs):
-        calls.append(kwargs.get("outlier_stats"))
+        # z_threshold is the 8th positional arg (data, bins, variables, indicators,
+        # target_var, multiplier, features, z_threshold); both sites pass it positionally.
+        z = args[7] if len(args) > 7 else kwargs.get("z_threshold")
+        z_args.append(z)
         return real_process_dataset(*args, **kwargs)
 
-    monkeypatch.setattr(io_mod, "process_dataset", recording_process_dataset)
+    monkeypatch.setattr(tuning_mod, "process_dataset", recording_process_dataset)
 
     np.random.seed(42)
     X = pd.DataFrame(
@@ -180,8 +184,50 @@ def test_val_fold_outlier_stats_come_from_train_fold(monkeypatch):
         random_state=42,
     )
 
-    assert calls, "process_dataset was never invoked"
-    passed_stats = [c for c in calls if c is not None]
-    assert passed_stats, "no val-fold call received train-derived outlier_stats (audit #32a leak)"
-    # calls alternate train (None) / val (train stats): half of them carry stats
-    assert len(passed_stats) == len(calls) // 2
+    assert z_args, "process_dataset was never invoked"
+    # Each fold processes train (z=3.0, winsorized) then val (z=0.0, realized).
+    train_calls = [z for z in z_args if z == 3.0]
+    val_calls = [z for z in z_args if z == 0.0]
+    assert val_calls, "val fold was not processed with z_threshold=0 (audit #5)"
+    assert train_calls, "train fold was not winsorized at the configured z_threshold (#56)"
+    assert len(train_calls) == len(val_calls)  # one train + one val per fold
+
+
+def test_tree_leaf_bounds_scale_to_small_grid():
+    """Constant-model bug: min_child_weight / min_child_samples must scale to the
+    bin count. On a 16-bin grid the search ceiling is 16 // 3 = 5, so no booster is
+    forced to a single leaf. The old fixed [10, 100] range required >= 10 bins per
+    leaf, collapsing every tree to a constant on small (e.g. pooled/retail) grids."""
+    rng = np.random.RandomState(0)
+    rows = []
+    for vx in range(1, 5):
+        for vy in range(1, 5):
+            for _ in range(25):  # 25 loans/bin over a 4x4 = 16-bin grid
+                pile = 100.0 + rng.rand() * 10
+                rows.append(
+                    {
+                        "var_x": vx,
+                        "var_y": vy,
+                        "todu_30ever_h6": (vx + vy) * 0.01 * pile + rng.rand(),  # real bin-level signal
+                        "todu_amt_pile_h6": pile,
+                        "status_name": "Booked",
+                    }
+                )
+    X = pd.DataFrame(rows)
+
+    _, models = tune_tree_models(
+        raw_data=X,
+        bins=None,
+        variables=["var_x", "var_y"],
+        indicators=["todu_30ever_h6", "todu_amt_pile_h6"],
+        target_var="b2_ever_h6",
+        multiplier=100.0,
+        z_threshold=3.0,
+        cv_folds=2,
+        n_trials=3,
+        random_state=0,
+    )
+
+    # leaf_hi = max(2, min(100, 16 // 3)) = 5 — both bounded well below the old 10.
+    assert 1 <= models["XGBoost (Optuna Tuned)"].get_params()["min_child_weight"] <= 5
+    assert 1 <= models["LightGBM (Optuna Tuned)"].get_params()["min_child_samples"] <= 5

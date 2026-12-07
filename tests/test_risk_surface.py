@@ -9,7 +9,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
-from src.risk_surface import (
+from src.report.risk_surface import (
     CATEGORY_CODE,
     CATEGORY_ORDER,
     aggregate_to_cells,
@@ -42,6 +42,23 @@ def test_classify_carries_components_and_accept_weight():
     assert a1["acc_wt"] == 100.0 and a1["rej_wt"] == 0.0
     a2 = long[long["a"] == 2.0].iloc[0]
     assert a2["acc_wt"] == 0.0 and a2["rej_wt"] == 100.0
+
+
+@pytest.mark.parametrize("missing", ["todu_30ever_h6", "todu_amt_pile_h6"])
+def test_classify_raises_on_missing_risk_column(missing):
+    """#49: a summary missing a risk column must fail loudly, not silently zero
+    it into a fabricated flat-0 / empty surface."""
+    summary = _summary().drop(columns=[missing])
+    with pytest.raises(ValueError, match="missing required risk column"):
+        classify_cells(summary, {(1.0, 1.0)}, ["a", "b"])
+
+
+def test_classify_tolerates_missing_booked_before_column():
+    """A missing booked-before column is optional: defaults to 'no prior bookings'
+    (all cells swap_in/rejected), not an error."""
+    summary = _summary().drop(columns=["todu_amt_pile_h6_boo"])
+    cells = aggregate_to_cells(classify_cells(summary, {(1.0, 1.0)}, ["a", "b"]), ["a", "b"])
+    assert set(cells["category"]) <= {"swap_in", "rejected"}  # no keep/swap_out without booked-before
 
 
 # ----------------------------- aggregate_to_cells -----------------------------
@@ -147,7 +164,7 @@ def test_category_code_order():
 def test_summary_path_selects_period():
     from pathlib import Path
 
-    from plot_risk_surface import _summary_path
+    from src.report.risk_surface_batch import _summary_path
 
     data = Path("/x/data")
     assert _summary_path(data, "_base", "main").name == "data_summary_desagregado_base.csv"

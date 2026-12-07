@@ -1,4 +1,4 @@
-"""Pure-function coverage tests for src.inference_optimized helpers.
+"""Pure-function coverage tests for src.model.inference_optimized helpers.
 
 Covers the small stateless helpers that don't require a full model training run:
 complexity ranking, 1SE rule, CV splitter, feature-set generation, outlier stats,
@@ -9,7 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src import inference_optimized as io
+from src.model import inference_optimized as io
+from src.model import training
 
 
 class TestGetModelComplexity:
@@ -133,14 +134,14 @@ class TestGenerateRegressionVariables:
 class TestCalculateTargetMetric:
     def test_basic_calculation(self):
         df = pd.DataFrame({"num": [1, 2, 3], "den": [10, 20, 30]})
-        result = io.calculate_target_metric(df, multiplier=100.0, numerator="num", denominator="den")
+        result = training.calculate_target_metric(df, multiplier=100.0, numerator="num", denominator="den")
         assert len(result) == 3
         # 1/10 * 100 = 10
         assert result[0] == pytest.approx(10.0, rel=1e-6)
 
     def test_zero_denominator_handled(self):
         df = pd.DataFrame({"num": [1, 2], "den": [10, 0]})
-        result = io.calculate_target_metric(df, multiplier=100.0, numerator="num", denominator="den")
+        result = training.calculate_target_metric(df, multiplier=100.0, numerator="num", denominator="den")
         assert len(result) == 2
         # Second row should be NaN or 0 depending on implementation
         assert np.isnan(result[1]) or result[1] == 0.0
@@ -232,6 +233,67 @@ class TestProcessDataset:
         assert "n_observations" in out.columns
         assert len(out) == 4  # 4 unique bin combinations
 
+    def test_winsorizes_extreme_target_bin_instead_of_dropping(self):
+        """#56: an extreme-risk bin is CLIPPED to the threshold boundary, not
+        removed — every observed bin keeps influencing the fit, and the high-risk
+        tail is retained (bounded) rather than dropped and extrapolated lower."""
+        # 10 well-behaved bins around risk 1.0 + one extreme high-risk bin.
+        rows = []
+        for i in range(10):
+            rows.append(
+                {
+                    "var0": i,
+                    "var1": 1,
+                    "todu_30ever_h6": 1.0,
+                    "todu_amt_pile_h6": 100.0,  # target = 100 * 1/100 = 1.0
+                    "oa_amt_h0": 100.0,
+                }
+            )
+        rows.append(
+            {"var0": 99, "var1": 1, "todu_30ever_h6": 50.0, "todu_amt_pile_h6": 100.0, "oa_amt_h0": 100.0}
+        )  # target = 50.0 (extreme)
+        df = pd.DataFrame(rows)
+
+        out = io.process_dataset(
+            df,
+            bins=(None, None),
+            variables=["var0", "var1"],
+            indicators=["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"],
+            target_var="target",
+            multiplier=100.0,
+            var_reg=[],
+            z_threshold=3.0,
+        )
+        assert len(out) == 11  # ALL bins retained (was 10 under the old drop)
+        extreme = out[out["var0"] == 99].iloc[0]["target"]
+        assert extreme < 50.0  # clipped down toward the boundary
+        assert extreme > 1.0  # but still the highest-risk cell (above the median)
+        assert extreme == out["target"].max()
+
+    def test_z_threshold_zero_disables_winsorization(self):
+        """z_threshold == 0 leaves the extreme target untouched."""
+        df = pd.DataFrame(
+            {
+                "var0": list(range(11)),
+                "var1": [1] * 11,
+                "todu_30ever_h6": [1.0] * 10 + [50.0],
+                "todu_amt_pile_h6": [100.0] * 11,
+                "oa_amt_h0": [100.0] * 11,
+            }
+        )
+        out = io.process_dataset(
+            df,
+            bins=(None, None),
+            variables=["var0", "var1"],
+            indicators=["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"],
+            target_var="target",
+            multiplier=100.0,
+            var_reg=[],
+            z_threshold=0,
+        )
+        assert len(out) == 11
+        assert out["target"].max() == pytest.approx(50.0)  # untouched
+
 
 class TestEvaluateHoldoutRmse:
     """Winner-only held-out RMSE report (audit #7)."""
@@ -304,3 +366,33 @@ class TestNadeauBengioCvSe:
         # No correction term defined for k<2; falls back to the naive std/√n.
         assert io._nadeau_bengio_cv_se(0.02, 1) == pytest.approx(0.02)
         assert io._nadeau_bengio_cv_se(0.0, 4) == pytest.approx(0.0)
+
+
+class TestCheckModelDiscriminates:
+    """Hard gate against a constant / no-discriminatory-power risk model."""
+
+    @staticmethod
+    def _agg():
+        return pd.DataFrame({"f": [1.0, 2.0, 3.0, 4.0], "target": [0.1, 0.3, 0.5, 0.9]})
+
+    def test_raises_on_constant_predictions(self):
+        from sklearn.dummy import DummyRegressor
+
+        agg = self._agg()
+        const = DummyRegressor(strategy="mean").fit(agg[["f"]], agg["target"])  # predicts the mean
+        with pytest.raises(io.DegenerateModelError, match="no discriminatory power"):
+            io._check_model_discriminates(const, agg, ["f"], "target", "ConstModel", train_r2=0.0)
+
+    def test_passes_for_varying_model(self):
+        from sklearn.linear_model import LinearRegression
+
+        agg = self._agg()
+        lin = LinearRegression().fit(agg[["f"]], agg["target"])  # predictions track f
+        io._check_model_discriminates(lin, agg, ["f"], "target", "Linear", train_r2=0.99)  # no raise
+
+    def test_noop_for_single_bin(self):
+        from sklearn.dummy import DummyRegressor
+
+        agg = pd.DataFrame({"f": [1.0], "target": [0.1]})
+        const = DummyRegressor(strategy="mean").fit(agg[["f"]], agg["target"])
+        io._check_model_discriminates(const, agg, ["f"], "target", "C", train_r2=0.0)  # <2 bins → skip

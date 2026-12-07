@@ -10,6 +10,16 @@ reproduced the headline from the pinned inputs, then tried to break it. Reproduc
 > scikit-learn 1.9.0 was shown behaviour-neutral vs 1.8.0 by a controlled A/B (bit-identical accepted-cell set), and the
 > data snapshot SHA-256 is unchanged. The reference now pins the committed standalone config
 > `reports/validation/reference/no_premium_cd_config.toml` (`reject_inference_method="parceling"`, `use_mr_outcomes=true`).
+>
+> **Re-pin (2026-12-07, commit `1da7dab`) — the reference above is retired.** Its data file
+> (`data/demanda_direct_out.sas7bdat`, SHA-256 `7cce2ceba083…`) is no longer available, so the June reference could not be
+> re-run. A new reference was established for `direct-known-no_premium-cd` (`segment_filter = direct/pl/known/nopremium/c-d`) on the current
+> extract `data/out_cutoffs_direct.sas7bdat` (SHA-256 `2b34fc49c990…`, 1,779,092 rows) and the current configuration
+> (window 2024-08 → 2025-07, booked-risk shrinkage `k = 25`, target 1.1%): **risk 1.0934% / production €41,037,975 /
+> 87 cells**, pinned to `reports/validation/reference/direct-known-no_premium-cd_config.toml`. Two further end-to-end runs (full retrain)
+> reproduced it exactly: PASS, risk Δ 0.0 pp, production Δ 0.0%, `snapshot_match=True`. **Only the reproduction was redone.**
+> The figures, tables and adversarial findings in the rest of this report describe the June reference and were NOT re-run
+> on the new extract; the two headlines are not comparable (different data, window and configuration).
 > **§1's table reflects this new baseline. The §2 adversarial review has been re-run on this baseline (2026-06-16) — see
 > the note under §2 — except the `no_premium_ef`/`ab`/`premium` family backtest rows in §2.2, which still require the
 > full direct-portfolio batch and remain `e4de697`-vintage.**

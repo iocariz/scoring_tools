@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression, Ridge
 
-from src.estimators import HurdleRegressor
+from src.model.estimators import HurdleRegressor
 
 # =============================================================================
 # HurdleRegressor Tests
@@ -147,6 +147,40 @@ class TestHurdleRegressorParams:
         assert params["classifier"] is clf
         assert params["regressor"] is reg
 
+    def test_set_params_nested_on_present_estimator(self):
+        # Applying a nested param on a present sub-estimator works; setting the estimator and
+        # its nested param in ONE call also works (top-level applied before nested).
+        model = HurdleRegressor()
+        model.set_params(classifier=LogisticRegression(), classifier__C=0.25)
+        assert model.classifier.get_params()["C"] == 0.25
+
+    def test_set_params_nested_on_none_raises_not_silently_dropped(self):
+        # classifier is None -> a nested classifier__ param can't apply. Raise (sklearn
+        # semantics) instead of silently dropping it.
+        model = HurdleRegressor()
+        with pytest.raises(ValueError, match="classifier.*is None"):
+            model.set_params(classifier__C=0.5)
+
+
+class TestHurdleRegressorNotFitted:
+    def test_predict_before_fit_raises_not_fitted(self):
+        from sklearn.exceptions import NotFittedError
+
+        model = HurdleRegressor()
+        X = np.array([[1.0], [2.0]])
+        with pytest.raises(NotFittedError):
+            model.predict(X)
+
+    def test_predict_binary_and_magnitude_before_fit_raise(self):
+        from sklearn.exceptions import NotFittedError
+
+        model = HurdleRegressor()
+        X = np.array([[1.0], [2.0]])
+        with pytest.raises(NotFittedError):
+            model.predict_binary(X)
+        with pytest.raises(NotFittedError):
+            model.predict_magnitude(X)
+
 
 # =============================================================================
 # TweedieGLM Tests
@@ -157,7 +191,7 @@ class TestTweedieGLM:
     """Tests for the TweedieGLM estimator."""
 
     def test_init(self):
-        from src.estimators import TweedieGLM
+        from src.model.estimators import TweedieGLM
 
         model = TweedieGLM(power=1.6, alpha=0.1)
         assert model.power == 1.6
@@ -165,7 +199,7 @@ class TestTweedieGLM:
         assert model.link == "log"
 
     def test_fit_mixed_data(self):
-        from src.estimators import TweedieGLM
+        from src.model.estimators import TweedieGLM
 
         np.random.seed(42)
         n = 100
@@ -185,7 +219,7 @@ class TestTweedieGLM:
         assert (preds >= 0).all()
 
     def test_fit_sample_weights(self):
-        from src.estimators import TweedieGLM
+        from src.model.estimators import TweedieGLM
 
         X = np.array([[1], [2], [3]])
         y = np.array([0, 10, 20])
@@ -303,7 +337,7 @@ class TestTweedieGLMExposureWeighting:
         return X, y, exposure
 
     def test_predicts_rate_without_exposure_column(self):
-        from src.estimators import TweedieGLM
+        from src.model.estimators import TweedieGLM
 
         X, y, exposure = self._data()
         model = TweedieGLM(power=1.5, alpha=0.5)
@@ -314,7 +348,7 @@ class TestTweedieGLMExposureWeighting:
         assert (preds >= 0).all()  # log link ⇒ non-negative rate
 
     def test_no_log_exposure_feature_added(self):
-        from src.estimators import TweedieGLM
+        from src.model.estimators import TweedieGLM
 
         X, y, exposure = self._data()
         model = TweedieGLM(power=1.5, alpha=0.5).fit(X, y, sample_weight=exposure)
@@ -323,7 +357,7 @@ class TestTweedieGLMExposureWeighting:
         assert not hasattr(model, "exposure_col")
 
     def test_sample_weight_changes_fit(self):
-        from src.estimators import TweedieGLM
+        from src.model.estimators import TweedieGLM
 
         X, y, exposure = self._data()
         unw = TweedieGLM(power=1.5, alpha=0.1).fit(X, y).predict(X)
@@ -334,7 +368,7 @@ class TestTweedieGLMExposureWeighting:
     def test_prepare_model_input_appends_no_exposure(self):
         import pandas as pd
 
-        from src.estimators import TweedieGLM, prepare_model_input
+        from src.model.estimators import TweedieGLM, prepare_model_input
 
         data = pd.DataFrame({"var0": [1.0, 2.0], "var1": [3.0, 4.0], "todu_amt_pile_h6": [900.0, 1100.0]})
         out = prepare_model_input(data, ["var0", "var1"], TweedieGLM())

@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.reject_inference import (
+from src.optimize.reject_inference import (
     _enforce_multiplier_monotonicity,
     _fix_partial_order_violations,
     apply_parceling_adjustment,
@@ -220,6 +220,71 @@ class TestBayesianSmoothing:
         # Smoothed rate for large bin (2,2) should barely change
         assert bin_22["smoothed_acceptance_rate"] < bin_22["acceptance_rate"]
 
+    def test_smoothing_prior_mean_unbiased_at_low_global_rate(self):
+        """At a very low global acceptance rate the Beta prior mean must equal global_rate, not
+        be inflated toward 0.5 by an asymmetric alpha floor. A tiny 0-acceptance bin should be
+        shrunk to just BELOW global_rate (prior mean × shrinkage); the old max(.,0.5) alpha floor
+        pushed the prior mean ABOVE global_rate (anti-conservative in deep-reject bins)."""
+        demand = _make_demand(
+            [
+                # Bin (1,1): 4 booked / 196 score-rejected -> drives global_rate ≈ 0.02
+                *[(1, 1, "booked", None)] * 4,
+                *[(1, 1, "rejected", "09-score")] * 196,
+                # Bin (2,2): a single score-rejected record -> tiny, prior-dominated
+                *[(2, 2, "rejected", "09-score")] * 1,
+            ]
+        )
+        rates = compute_acceptance_rates(demand, VARIABLES, bayesian_smoothing=True, bayesian_prior_strength=20.0)
+        global_rate = 4 / 201  # ≈ 0.0199
+        tiny = rates[rates["var0"] == 2].iloc[0]["smoothed_acceptance_rate"]
+        # Unbiased: prior mean == global_rate, so the 0-acceptance tiny bin lands just below it
+        # (≈ global_rate × strength/(strength+1)); the old floored prior put it ABOVE global_rate.
+        assert tiny < global_rate
+        assert tiny == pytest.approx(global_rate * 20 / 21, rel=0.05)
+
+
+class TestPriorDominanceDiagnostic:
+    """The smoothing logs whether a segment's acceptance rates are prior-driven (sensitive to
+    reject_bayesian_prior_strength) or data-driven (robust) via the prior weight K/(n_eff+K)."""
+
+    def _warnings(self, demand, K):
+        from io import StringIO
+
+        from loguru import logger
+
+        buf = StringIO()
+        hid = logger.add(buf, format="{message}", level="WARNING")
+        try:
+            compute_acceptance_rates(
+                demand,
+                VARIABLES,
+                bayesian_smoothing=True,
+                bayesian_prior_strength=K,
+                decay_half_life_months=6.0,  # decay path → effective prior == configured K (no auto-tune)
+                date_col="mis_date",
+            )
+        finally:
+            logger.remove(hid)
+        return buf.getvalue()
+
+    def test_warns_when_prior_dominated(self):
+        # Tiny bins (~3 records each) + large prior → prior weight 100/103 ≈ 0.97 > 0.5.
+        rows = []
+        for b in range(4):
+            rows.append((b, b, "2026-01-01", "booked", None))
+            rows += [(b, b, "2026-01-01", "rejected", "09-score")] * 2
+        demand = _make_demand_with_dates(rows)
+        assert "PRIOR-DOMINATED" in self._warnings(demand, K=100.0)
+
+    def test_no_warn_when_data_dominated(self):
+        # Large bins (~240 records each) + small prior → prior weight 2/242 ≈ 0.008 < 0.5.
+        rows = []
+        for b in range(2):
+            rows += [(b, b, "2026-01-01", "booked", None)] * 120
+            rows += [(b, b, "2026-01-01", "rejected", "09-score")] * 120
+        demand = _make_demand_with_dates(rows)
+        assert "PRIOR-DOMINATED" not in self._warnings(demand, K=2.0)
+
 
 # =============================================================================
 # Time-aware acceptance rate Tests
@@ -282,6 +347,26 @@ class TestTimeAwareAcceptanceRates:
 
         bin_11 = rates[(rates["var0"] == 1) & (rates["var1"] == 1)].iloc[0]
         assert bin_11["acceptance_rate"] == pytest.approx(expected, rel=1e-3)
+
+    def test_decay_with_unparseable_dates_falls_back_to_counts_no_crash(self):
+        """Decay requested but every date is unparseable -> max_date is NaT. The old code set
+        decay=None but never computed the counts-based aggregates, so the merge NameErrored.
+        Now it falls back to unweighted counts and returns valid rates."""
+        demand = _make_demand_with_dates(
+            [
+                (1, 1, "not-a-date", "booked", None),
+                (1, 1, "also-bad", "rejected", "09-score"),
+            ]
+        )
+        rates = compute_acceptance_rates(
+            demand,
+            VARIABLES,
+            recent_months=None,
+            decay_half_life_months=0.5,  # decay requested
+        )
+        # Unweighted fallback: 1 booked + 1 score-rejected -> acceptance rate 0.5
+        bin_11 = rates[(rates["var0"] == 1) & (rates["var1"] == 1)].iloc[0]
+        assert bin_11["acceptance_rate"] == pytest.approx(0.5)
 
     def test_empirical_bayes_adjusts_effective_prior_strength(self):
         """Empirical-Bayes should adapt prior strength based on cross-bin variance.
@@ -795,6 +880,48 @@ class TestMonotonicityEnforcement:
         mults = enforced.sort_values("var0")["reject_risk_multiplier"].values
         np.testing.assert_array_almost_equal(mults, [1.0, 1.5, 2.0])
 
+    def test_weighted_isotonic_pools_toward_high_evidence_bin(self):
+        """A violating pair pools by the EXPOSURE-weighted mean, not the 1:1 midpoint: the
+        high-evidence bin dominates the pooled value (audit: unweighted PAVA was evidence-blind)."""
+        result = pd.DataFrame(
+            {
+                "var0": [1, 2],
+                "var1": [1, 1],
+                "reject_risk_multiplier": [3.0, 1.0],  # violates increasing monotonicity in var0
+                "_ev": [1000.0, 10.0],  # bin 0 has 100x the evidence
+            }
+        )
+        # Unweighted: pooled to the simple midpoint 2.0
+        unweighted = _enforce_multiplier_monotonicity(result.copy(), VARIABLES)
+        assert unweighted["reject_risk_multiplier"].tolist() == pytest.approx([2.0, 2.0])
+        # Weighted: pooled toward the high-evidence bin's 3.0
+        weighted = _enforce_multiplier_monotonicity(result.copy(), VARIABLES, weight_col="_ev")
+        expected = (3.0 * 1000 + 1.0 * 10) / 1010
+        assert weighted["reject_risk_multiplier"].tolist() == pytest.approx([expected, expected])
+        assert weighted["reject_risk_multiplier"].iloc[0] > 2.5  # clearly toward 3.0, not the midpoint
+
+    def test_weighted_partial_order_pools_toward_high_evidence(self):
+        """The poset block-pooling (_fix_partial_order_violations) is also exposure-weighted."""
+        # (2,2) dominates (1,1) but is LESS risky (1.0 < 3.0) -> violation -> pool.
+        result = pd.DataFrame(
+            {
+                "var0": [1, 2],
+                "var1": [1, 2],
+                "reject_risk_multiplier": [3.0, 1.0],
+                "_ev": [10.0, 1000.0],  # the dominating (2,2) cell has 100x evidence
+            }
+        )
+        unweighted = result.copy()
+        n_u = _fix_partial_order_violations(unweighted, VARIABLES, set())
+        assert n_u == 1
+        assert unweighted["reject_risk_multiplier"].tolist() == pytest.approx([2.0, 2.0])
+        weighted = result.copy()
+        n_w = _fix_partial_order_violations(weighted, VARIABLES, set(), weight_col="_ev")
+        expected = (3.0 * 10 + 1.0 * 1000) / 1010
+        assert n_w == 1
+        assert weighted["reject_risk_multiplier"].tolist() == pytest.approx([expected, expected])
+        assert weighted["reject_risk_multiplier"].iloc[0] < 1.5  # toward the high-evidence 1.0
+
     def test_monotonicity_in_parceling(self):
         """enforce_monotonicity param in apply_parceling_adjustment works."""
         repesca = pd.DataFrame(
@@ -1018,7 +1145,7 @@ class TestApplyRejectInference:
 class TestConfigRejectInference:
     def test_default_values(self):
         """PreprocessingSettings has reject inference defaults."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         settings = PreprocessingSettings(
             keep_vars=["authorization_id"],
@@ -1041,7 +1168,7 @@ class TestConfigRejectInference:
 
     def test_custom_values(self):
         """PreprocessingSettings accepts custom reject inference config."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         settings = PreprocessingSettings(
             keep_vars=["authorization_id"],
@@ -1075,7 +1202,7 @@ class TestConfigRejectInference:
 
     def test_invalid_method_rejected(self):
         """Invalid reject_inference_method is rejected by pydantic."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         with pytest.raises(ValueError):
             PreprocessingSettings(
@@ -1091,7 +1218,7 @@ class TestConfigRejectInference:
 
     def test_uplift_factor_bounds(self):
         """reject_uplift_factor respects ge=0 and le=10 bounds."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         with pytest.raises(ValueError):
             PreprocessingSettings(
@@ -1107,7 +1234,7 @@ class TestConfigRejectInference:
 
     def test_max_multiplier_bounds(self):
         """reject_max_risk_multiplier respects ge=1 and le=10 bounds."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         with pytest.raises(ValueError):
             PreprocessingSettings(
@@ -1123,7 +1250,7 @@ class TestConfigRejectInference:
 
     def test_sigmoid_parceling_method_accepted(self):
         """sigmoid is accepted as a valid parceling method."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         settings = PreprocessingSettings(
             keep_vars=["authorization_id"],
@@ -1139,7 +1266,7 @@ class TestConfigRejectInference:
 
     def test_invalid_parceling_method_rejected(self):
         """Invalid parceling method is rejected by pydantic."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         with pytest.raises(ValueError):
             PreprocessingSettings(
@@ -1155,7 +1282,7 @@ class TestConfigRejectInference:
 
     def test_calibration_gamma_bounds(self):
         """ri_calibration_gamma must be in (0, 1]."""
-        from src.config import PreprocessingSettings
+        from src.core.config import PreprocessingSettings
 
         with pytest.raises(ValueError):
             PreprocessingSettings(
@@ -1217,6 +1344,109 @@ class TestPartialOrderVerification:
                         f"Partial-order violation: {idx_a} dominates {idx_b} "
                         f"but mult {mults[idx_a]:.4f} < {mults[idx_b]:.4f}"
                     )
+
+
+class TestIsotonicSolverStatus:
+    """Audit 2026-11-27 A19: SLSQP often stops AT the optimum with status 8 ("positive directional
+    derivative for linesearch") because ``ftol=1e-12`` cannot be met numerically. Raising on any
+    non-success status aborted the segment on a correct answer. A non-success return is accepted
+    only when the point is order-feasible and every cell is provably within a small distance of
+    the minimizer of the convex problem (a KKT-based bound); anything else still raises."""
+
+    VARIABLES = ["a", "b", "c"]
+
+    @staticmethod
+    def _grid(seed: int, shape: tuple[int, int, int] = (6, 5, 2)) -> pd.DataFrame:
+        import itertools
+
+        rng = np.random.RandomState(seed)
+        cells = list(itertools.product(*[range(1, size + 1) for size in shape]))
+        grid = pd.DataFrame(cells, columns=["a", "b", "c"]).astype(float)
+        grid["reject_risk_multiplier"] = rng.uniform(1.0, 4.5, len(grid))
+        grid["_ev"] = rng.lognormal(4, 2, len(grid)).clip(1, 3e4)
+        return grid
+
+    @staticmethod
+    def _report_status(monkeypatch, status: int, transform=lambda x: x) -> None:
+        """Make SLSQP report *status* (not success) at ``transform(its real solution)``, whatever
+        status the platform's solver really returned."""
+        import scipy.optimize
+
+        real_minimize = scipy.optimize.minimize
+
+        def fake(*args, **kwargs):
+            solved = real_minimize(*args, **kwargs)
+            solved.x = transform(solved.x)
+            solved.success, solved.status = False, status
+            solved.message = "Positive directional derivative for linesearch"
+            return solved
+
+        monkeypatch.setattr(scipy.optimize, "minimize", fake)
+
+    def test_status_8_at_the_optimum_is_accepted(self, monkeypatch):
+        expected = self._grid(0)
+        _fix_partial_order_violations(expected, self.VARIABLES, {"a"}, weight_col="_ev")
+
+        grid = self._grid(0)
+        self._report_status(monkeypatch, status=8)
+        n_violations = _fix_partial_order_violations(grid, self.VARIABLES, {"a"}, weight_col="_ev")
+
+        assert n_violations > 0
+        np.testing.assert_allclose(grid["reject_risk_multiplier"], expected["reject_risk_multiplier"])
+        assert _count_partial_order_violations(grid, self.VARIABLES, {"a"}) == 0
+
+    def test_non_optimal_feasible_point_still_raises(self, monkeypatch):
+        """A flat surface satisfies every order constraint but is not the least-squares fit."""
+        self._report_status(monkeypatch, status=8, transform=lambda x: np.full_like(x, x.mean()))
+
+        with pytest.raises(RuntimeError, match="projection failed"):
+            _fix_partial_order_violations(self._grid(0), self.VARIABLES, {"a"}, weight_col="_ev")
+
+    def test_infeasible_point_still_raises(self, monkeypatch):
+        # 1 - x reverses every order relation of the (non-constant) solution
+        self._report_status(monkeypatch, status=8, transform=lambda x: 1.0 - x)
+
+        with pytest.raises(RuntimeError, match="projection failed"):
+            _fix_partial_order_violations(self._grid(0), self.VARIABLES, {"a"}, weight_col="_ev")
+
+    def test_error_bound_is_weight_aware(self):
+        """A low-evidence cell 0.05 away from its optimum has a gradient of only 2 * w * 0.05; a
+        plain residual norm would wave it through. The bound must report the 0.05."""
+        from src.optimize.reject_inference import _KKT_CELL_TOL, _optimality_error_bound
+
+        y = np.array([0.2, 0.8, 0.5])
+        w = np.array([1.0, 1.0, 1e-6])
+        A = np.array([[-1.0, 1.0, 0.0]])  # x1 >= x0, inactive at the optimum x* = y
+        off = y + np.array([0.0, 0.0, 0.05])
+
+        assert _optimality_error_bound(y, 2 * w * (y - y), A, w) == 0.0
+        bound = _optimality_error_bound(off, 2 * w * (off - y), A, w)
+        assert bound == pytest.approx(0.05)
+        assert bound > _KKT_CELL_TOL
+
+    def test_error_bound_is_infinite_when_multipliers_cannot_be_computed(self, monkeypatch):
+        import scipy.optimize
+
+        from src.optimize.reject_inference import _optimality_error_bound
+
+        def no_convergence(*args, **kwargs):
+            raise RuntimeError("Maximum number of iterations reached.")
+
+        monkeypatch.setattr(scipy.optimize, "nnls", no_convergence)
+        x = np.array([0.5, 0.5])
+        bound = _optimality_error_bound(x, np.array([0.1, -0.1]), np.array([[-1.0, 1.0]]), np.ones(2))
+        assert bound == float("inf")
+
+    @pytest.mark.parametrize("seed", [1, 2, 5])
+    def test_grids_that_stop_with_status_8_do_not_raise(self, seed):
+        """Unmocked: on the machine the audit ran on these 12 x 10 x 2 grids with heavy-tailed
+        evidence stop with status 8 (as did 9 of 12 grids of the live 20 x 10 x 2 shape). Whatever
+        status the platform's BLAS produces, the projection must return an order-feasible surface."""
+        grid = self._grid(seed, shape=(12, 10, 2))
+
+        _fix_partial_order_violations(grid, self.VARIABLES, {"a"}, weight_col="_ev")
+
+        assert _count_partial_order_violations(grid, self.VARIABLES, {"a"}) == 0
 
 
 class TestPosetIsotonicProjection:

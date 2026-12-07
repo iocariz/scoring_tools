@@ -6,19 +6,23 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from src.backtest import (
+from src.core.utils import calculate_b2_ever_h6
+from src.governance.backtest import (
+    BacktestError,
     BacktestResult,
     _acceptance_rate,
     _realized_metrics,
     apply_policy,
+    backtest_segment,
+    build_holdout_window,
     derive_holdout_window,
     write_backtest_report,
     write_consolidated_report,
 )
-from src.utils import calculate_b2_ever_h6
 
 
 def _settings(date_fin="2025-05-01"):
@@ -83,6 +87,42 @@ def test_realized_metrics_zero_denominator_returns_none():
     assert m["risk"] is None
 
 
+def test_realized_metrics_excludes_incomplete_h6_from_point_and_ci():
+    """#41: a loan with a valid default but NaN exposure (incomplete H6) must be
+    excluded from BOTH the risk point estimate AND the bootstrap CI — the old
+    per-column .sum() put its default in the numerator while the row-wise CI
+    dropped it, so the CI bracketed a different quantity than the point."""
+    booked = pd.DataFrame(
+        {
+            "a": [1.0, 1.0, 1.0],
+            "b": [10.0, 10.0, 10.0],
+            "oa_amt_h0": [100.0, 200.0, 300.0],
+            "todu_30ever_h6": [1.0, 2.0, 5.0],  # row 2 has a "default"...
+            "todu_amt_pile_h6": [100.0, 100.0, float("nan")],  # ...but NaN exposure → incomplete
+        }
+    )
+    accepted = apply_policy(booked, ["a", "b"], {(1.0, 10.0)})  # all three cells accepted
+    m = _realized_metrics(booked, accepted, multiplier=7.0)
+
+    # Risk computed over the 2 complete loans only: 7*(1+2)/(100+100)*100 = 10.5
+    assert m["risk"] == pytest.approx(10.5)
+    assert m["n_incomplete_h6"] == 1
+    assert m["n_defaults"] == 2  # the incomplete loan's default is not counted
+    assert m["todu_30ever_h6"] == pytest.approx(3.0)  # not 8.0 (per-column sum incl. the dropped loan)
+    # Production is unaffected by H6 completeness — all 3 accepted loans.
+    assert m["production"] == 600.0
+    # CI is defined and brackets the (complete-only) point estimate.
+    assert m["risk_ci_lower"] is not None and m["risk_ci_lower"] <= m["risk"] <= m["risk_ci_upper"]
+
+
+@pytest.mark.parametrize("kwargs", [{"holdout_start": "2025-06-01"}, {"holdout_end": "2025-08-01"}])
+def test_backtest_segment_rejects_one_sided_holdout_override(tmp_path, kwargs):
+    """#41: a one-sided holdout override was silently ignored (fell through to
+    auto-derive) — it must now fail fast with a clear error."""
+    with pytest.raises(BacktestError, match="both or neither"):
+        backtest_segment(pd.DataFrame(), _settings(), tmp_path, **kwargs)
+
+
 def test_acceptance_rate():
     demand = pd.DataFrame({"a": [1.0, 2.0, 3.0, 4.0], "b": [1.0, 1.0, 1.0, 1.0]})
     acc = apply_policy(demand, ["a", "b"], {(1.0, 1.0), (2.0, 1.0)})  # 2 of 4
@@ -108,6 +148,41 @@ def test_derive_holdout_window_insufficient_when_no_mature_post_training():
     data = pd.DataFrame({"mis_date": pd.to_datetime(["2025-06-01", "2025-07-01"])})
     w = derive_holdout_window(data, _settings("2025-05-01"), maturity_months=6)
     assert w["sufficient"] is False  # cutoff 2025-01 is BEFORE training end 2025-05
+
+
+# --------------------------- build_holdout_window (audit #2) ----------------
+# Data extends to 2026-01-15; training ends 2025-05-01; maturity 6mo →
+# mature cutoff 2025-07-15. Valid override windows live in (2025-05-01, 2025-07-15].
+_OOT_DATA = pd.DataFrame({"mis_date": pd.to_datetime(["2025-06-15", "2025-10-15", "2026-01-15"])})
+
+
+def test_build_holdout_window_no_override_delegates_to_auto():
+    w = build_holdout_window(_OOT_DATA, _settings("2025-05-01"), 6, None, None)
+    assert w == derive_holdout_window(_OOT_DATA, _settings("2025-05-01"), 6)
+
+
+def test_build_holdout_window_valid_override_accepted():
+    w = build_holdout_window(_OOT_DATA, _settings("2025-05-01"), 6, "2025-06-01", "2025-07-01")
+    assert w["sufficient"] is True
+    assert w["start"] == pd.Timestamp("2025-06-01")
+    assert w["end"] == pd.Timestamp("2025-07-01")
+
+
+def test_build_holdout_window_rejects_inverted_window():
+    with pytest.raises(BacktestError, match="empty"):
+        build_holdout_window(_OOT_DATA, _settings("2025-05-01"), 6, "2025-07-01", "2025-06-01")
+
+
+def test_build_holdout_window_rejects_overlap_with_training():
+    # start before training end → the OOT cohort would include training-period loans (leakage).
+    with pytest.raises(BacktestError, match="overlaps training"):
+        build_holdout_window(_OOT_DATA, _settings("2025-05-01"), 6, "2025-04-01", "2025-07-01")
+
+
+def test_build_holdout_window_rejects_immature_tail():
+    # end after the mature cutoff (2025-07-15) → cohorts with no realized H6.
+    with pytest.raises(BacktestError, match="not H6-mature"):
+        build_holdout_window(_OOT_DATA, _settings("2025-05-01"), 6, "2025-06-01", "2025-09-01")
 
 
 # ------------------------------- reporting ----------------------------------
@@ -143,6 +218,10 @@ class TestDriftFlag:
     def test_separated_cis_with_enough_defaults_is_drift(self):
         assert _result((0.6, 1.0), (1.5, 3.0), 20).drift_flag() == "DRIFT"
 
+    def test_oot_ci_entirely_below_insample_is_below(self):
+        # OOT CI [0.1,0.4] entirely below in-sample [0.6,1.0] → informational BELOW, not OK.
+        assert _result((0.6, 1.0), (0.1, 0.4), 20).drift_flag() == "BELOW"
+
     def test_too_few_defaults_is_inconclusive(self):
         # ef-like: only 2 OOT defaults → inconclusive regardless of the point estimate.
         assert _result((0.27, 2.12), (0.0, 7.38), 2).drift_flag() == "INCONCLUSIVE"
@@ -152,7 +231,7 @@ class TestDriftFlag:
 
 
 def test_bootstrap_risk_ci_brackets_point_estimate():
-    from src.backtest import _bootstrap_risk_ci
+    from src.governance.backtest import _bootstrap_risk_ci
 
     # 100 loans, ~5% with a default; CI should bracket the point b2 and be a (lo<=hi) tuple.
     rng = pd.Series(range(100))
@@ -185,6 +264,22 @@ def test_write_reports_roundtrip(tmp_path):
     assert "RI+stress" in md  # the predicted-caveat note
 
 
+def test_write_backtest_report_sanitizes_slashed_segment(tmp_path):
+    """A segment filter containing '/' must not create nested directories in the backtest
+    output path (regression: OSError 'Cannot save file into a non-existent directory'). The
+    real segment name is still preserved inside the CSV."""
+    result = _result((0.6, 1.0), (0.7, 1.2), 12)
+    result.segment = "direct/consolidation/known/nopremium/a-f"
+    paths = write_backtest_report(result, tmp_path, suffix="_base")
+    agg = paths["aggregate"]
+    # flat file directly under out_dir — the '/' did not spawn nested dirs
+    assert agg.parent == tmp_path
+    assert agg.name == "backtest_direct_consolidation_known_nopremium_a-f_base.csv"
+    assert agg.exists()
+    # real (unsanitized) segment name preserved in the data
+    assert pd.read_csv(agg)["segment"].iloc[0] == "direct/consolidation/known/nopremium/a-f"
+
+
 def test_insufficient_result_reports_gracefully(tmp_path):
     result = BacktestResult(segment="seg_b", sufficient=False, message="no mature out-of-time cohort", window={})
     paths = write_backtest_report(result, tmp_path, suffix="_base")
@@ -192,3 +287,25 @@ def test_insufficient_result_reports_gracefully(tmp_path):
     assert "calibration" not in paths  # no calibration when insufficient
     cons = write_consolidated_report([result], tmp_path, suffix="_base")
     assert "skipped" in cons["summary"].read_text()
+
+
+def test_per_cell_calibration_uses_only_loans_with_a_complete_h6_outcome():
+    """Audit 2026-11-27 A7: the aggregate realized risk applies the #41 completeness rule; the
+    per-cell table summed each column NaN-skipping, so a loan with exposure but no realized
+    numerator diluted its cell (here 10/700 would read 10/1400)."""
+    from src.governance.backtest import _per_cell_calibration
+
+    booked = pd.DataFrame(
+        {
+            "a": [1.0, 1.0, 1.0],
+            "b": [10.0, 10.0, 10.0],
+            "todu_30ever_h6": [10.0, np.nan, 0.0],
+            "todu_amt_pile_h6": [700.0, 700.0, np.nan],
+        }
+    )
+    training = pd.DataFrame({"a": [1.0], "b": [10.0], "todu_30ever_h6_boo": [5.0], "todu_amt_pile_h6_boo": [700.0]})
+
+    cal = _per_cell_calibration(booked, pd.Series([True, True, True]), training, ["a", "b"], {(1.0, 10.0)}, 7.0)
+
+    assert cal.loc[0, "oot_realized_risk_pct"] == pytest.approx(7 * 10 / 700 * 100)
+    assert cal.loc[0, "n_booked_oot"] == 1
