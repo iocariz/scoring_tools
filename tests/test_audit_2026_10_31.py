@@ -81,15 +81,16 @@ def test_hri_tree_tuning_weights_use_hri_denominator():
 # ---------------------------------------------------------------- F4: HRI + RI optimizer refused
 
 
-def test_hri_target_with_ri_optimizer_is_refused():
+def test_hri_target_with_ri_optimizer_is_accepted_once_trials_share_the_hri_path():
     hri = {
         "indicators": ["oa_amt", "oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6", "h_num_h6", "h_den_h6"],
         "risk_indicator": "hri_h6",
         "optimum_hri": 2.0,
     }
-    assert _settings(**hri).run_ri_optimizer is False  # still valid without the optimizer
-    with pytest.raises(ValueError, match="run_ri_optimizer"):
-        _settings(**hri, run_ri_optimizer=True)
+    assert _settings(**hri).run_ri_optimizer is False
+    # Refused until 2026-12-07; the trials now solve and calibrate on the HRI pair
+    # (tests/test_ri_optimizer_hri.py), so the combination is valid.
+    assert _settings(**hri, run_ri_optimizer=True).run_ri_optimizer is True
 
 
 # ---------------------------------------------------------------- F5: resimulation identity

@@ -42,6 +42,8 @@ Location: `src/model/inference_optimized.py`, `_prepare_pipeline_data`.
 ## F4 — P2: HRI reject-inference trials differed from the final application
 
 > **FIXED, 2026-10-31 (#264), by refusal.** `risk_indicator = "hri_h6"` with `run_ri_optimizer = true` fails config validation: the optimizer's trials solve and calibrate on the b2 basis without the HRI multiplier the final run applies (trial vs runtime rejected HRI numerator 50 vs 75 in the reproduction). Re-enable only once trials share the HRI path.
+>
+> **RE-ENABLED, 2026-12-07.** The trials now share the HRI path: in an HRI-optimised run they uplift the HRI numerator of the rejected demand, solve the MILP on `h_num_h6`/`h_den_h6` with multiplier 1 against `optimum_hri`, and score calibration on the HRI pair (`OptimizerInputs.indicator` / `apply_hri_multiplier`). Trial and runtime rejected HRI numerators agree in the reproduction (75 vs 75), and the combination passes config validation. A run that optimises HRI without the HRI model pair skips the optimizer with an error.
 
 ## F5 — P2: Resimulation accepted material config changes
 

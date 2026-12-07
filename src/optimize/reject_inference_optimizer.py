@@ -40,6 +40,7 @@ import pandas as pd
 from loguru import logger
 
 from src.core.constants import DEFAULT_RANDOM_STATE, Suffixes
+from src.core.risk_indicators import B2_H6, RiskIndicator
 from src.core.utils import calculate_b2_ever_h6
 from src.optimize.optimization_utils import CellGrid, evaluate_solution, milp_solve_cutoffs
 from src.optimize.reject_inference import (
@@ -77,6 +78,17 @@ class OptimizerInputs:
     #: (correct when stress is disabled; the financing-rate exclusion below
     #: still applies).
     repesca_pre_ri_calibration: pd.DataFrame | None = None
+    #: The indicator the run optimises: the trials' MILP and calibration use its pair, and
+    #: ``risk_target`` is in its units. ``multiplier`` stays the b2 one (the b2 shown beside).
+    indicator: RiskIndicator = B2_H6
+    #: Uplift the HRI numerator of the rejected demand, as the final run does when the HRI
+    #: model pair filled it.
+    apply_hri_multiplier: bool = False
+
+    @property
+    def target_multiplier(self) -> float:
+        """Multiplier of the optimised indicator (the b2 one for b2, 1 for an unmultiplied ratio)."""
+        return self.multiplier if self.indicator.multiplier_field is not None else 1.0
 
     def __post_init__(self) -> None:
         """Runtime validation of Literal-typed fields (todo #52).
@@ -100,8 +112,12 @@ def _compute_calibration_error(
     *,
     no_demand_anchor_percentile: float = 0.10,
     confidence_scale: float = 10.0,
+    num_col: str = "todu_30ever_h6",
+    den_col: str = "todu_amt_pile_h6",
 ) -> float:
     """Compute exposure-weighted mean squared relative calibration error.
+
+    *num_col* / *den_col* are the pair of the indicator being optimised (b2 by default).
 
     For each cell the selection-bias model predicts:
         target_risk = booked_risk / clip(acceptance_rate, MIN_EFFECTIVE_ACCEPTANCE_RATE) ^ gamma
@@ -139,12 +155,12 @@ def _compute_calibration_error(
     # Note: multiplier cancels in the relative error below; it is kept explicit
     # so both quantities read as actual annualized risks and stay correct if the
     # predicted/booked scaling factors ever diverge.
-    denom_boo = df["todu_amt_pile_h6_boo"].replace(0, np.nan)
-    booked_risk = multiplier * df["todu_30ever_h6_boo"] / denom_boo
+    denom_boo = df[f"{den_col}_boo"].replace(0, np.nan)
+    booked_risk = multiplier * df[f"{num_col}_boo"] / denom_boo
     target_risk = booked_risk / (acc**calibration_gamma)
 
-    denom_all = df["todu_amt_pile_h6"].replace(0, np.nan)
-    predicted_risk = multiplier * df["todu_30ever_h6"] / denom_all
+    denom_all = df[den_col].replace(0, np.nan)
+    predicted_risk = multiplier * df[num_col] / denom_all
 
     relative_error = (predicted_risk - target_risk) / target_risk
 
@@ -154,7 +170,7 @@ def _compute_calibration_error(
         logger.debug("RI calibration: no valid cells with target_risk > 0; returning inf")
         return np.inf
 
-    weights = df.loc[mask, "todu_amt_pile_h6"]
+    weights = df.loc[mask, den_col]
     total_weight = weights.sum()
     if total_weight == 0:
         logger.debug("RI calibration: all valid cells have zero exposure weight; returning inf")
@@ -177,8 +193,14 @@ def evaluate_ri_params(
 
     Returns:
         Dict with keys: uplift_factor, max_risk_multiplier, oa_amt_h0,
-        b2_ever_h6, feasible, n_cells_accepted, calibration_error.
+        b2_ever_h6, feasible, n_cells_accepted, calibration_error — plus, when the run
+        optimises another indicator, its rate under its own key and ``risk_indicator``.
     """
+    indicator = inputs.indicator
+    missing = [c for c in (indicator.num_col, indicator.den_col) if c not in inputs.indicators]
+    if missing:
+        raise ValueError(f"RI optimizer: the {indicator.key} trials need {missing} among the indicators.")
+    target_multiplier = inputs.target_multiplier
     _AUX_COLS = [
         "acceptance_rate",
         "smoothed_acceptance_rate",
@@ -199,6 +221,7 @@ def evaluate_ri_params(
             enforce_monotonicity=inputs.enforce_monotonicity,
             inv_vars=inputs.inv_vars,
             apply_h3_multiplier=inputs.apply_h3_multiplier,
+            apply_hri_multiplier=inputs.apply_hri_multiplier,
             no_demand_anchor_percentile=inputs.no_demand_anchor_percentile,
             confidence_scale=inputs.confidence_scale,
             quiet=True,
@@ -249,20 +272,32 @@ def evaluate_ri_params(
         merged_cal,
         inputs.acceptance_rates,
         inputs.variables,
-        inputs.multiplier,
+        target_multiplier,
         calibration_gamma,
         no_demand_anchor_percentile=inputs.no_demand_anchor_percentile,
         confidence_scale=inputs.confidence_scale,
+        num_col=indicator.num_col,
+        den_col=indicator.den_col,
     )
 
     # Build grid and solve MILP
     grid = CellGrid.from_summary(merged, inputs.variables)
-    mask = milp_solve_cutoffs(grid, risk_target, inputs.inv_vars, inputs.multiplier)
+    mask = milp_solve_cutoffs(
+        grid,
+        risk_target,
+        inputs.inv_vars,
+        target_multiplier,
+        risk_num_col=indicator.num_col,
+        risk_den_col=indicator.den_col,
+    )
 
     result = {
         "uplift_factor": uplift_factor,
         "max_risk_multiplier": max_risk_multiplier,
     }
+    other_indicator = indicator is not B2_H6
+    if other_indicator:
+        result["risk_indicator"] = indicator.key
 
     if mask is None or mask.sum() == 0:
         result.update(
@@ -274,6 +309,8 @@ def evaluate_ri_params(
                 "calibration_error": calibration_error,
             }
         )
+        if other_indicator:
+            result[indicator.key] = 0.0
         return result
 
     kpis = evaluate_solution(mask, grid, inputs.indicators, inputs.multiplier)
@@ -295,6 +332,9 @@ def evaluate_ri_params(
             "calibration_error": calibration_error,
         }
     )
+    if other_indicator:
+        den = float(kpis.get(indicator.den_col, 0.0))
+        result[indicator.key] = 100 * target_multiplier * float(kpis.get(indicator.num_col, 0.0)) / den if den else 0.0
     return result
 
 
@@ -355,13 +395,17 @@ def _select_best(results_df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "b2_ever_h6": float(best_row["b2_ever_h6"]),
         "calibration_error": float(best_row["calibration_error"]),
     }
+    risk_key = "b2_ever_h6"
+    if "risk_indicator" in results_df.columns:  # the run optimises another indicator: carry its rate
+        risk_key = str(best_row["risk_indicator"])
+        best_params.update({"risk_indicator": risk_key, risk_key: float(best_row[risk_key])})
 
     logger.info(
         f"RI optimizer best: uplift={best_params['uplift_factor']:.2f}, "
         f"max_mult={best_params['max_risk_multiplier']:.2f} | "
         f"calibration_error={best_params['calibration_error']:.6f} | "
         f"production={best_params['oa_amt_h0']:,.0f} | "
-        f"risk={best_params['b2_ever_h6']:.4f}%"
+        f"{risk_key}={best_params[risk_key]:.4f}%"
     )
 
     return results_df, best_params
@@ -526,7 +570,7 @@ def validate_ri_with_mr(
         f"RI MR validation: main_error={main_error:.6f}, mr_error={mr_error:.6f}, degradation={degradation:.2f}x"
     )
 
-    return {
+    validation = {
         "main_calibration_error": main_error,
         "mr_calibration_error": mr_error,
         "degradation_ratio": degradation,
@@ -534,3 +578,7 @@ def validate_ri_with_mr(
         "mr_oa_amt_h0": mr_result.get("oa_amt_h0", 0.0),
         "mr_b2_ever_h6": mr_result.get("b2_ever_h6", 0.0),
     }
+    if mr_inputs.indicator is not B2_H6:
+        key = mr_inputs.indicator.key
+        validation[f"mr_{key}"] = mr_result.get(key, 0.0)
+    return validation
