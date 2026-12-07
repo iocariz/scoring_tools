@@ -9,7 +9,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
-from src.risk_surface import (
+from src.report.risk_surface import (
     CATEGORY_CODE,
     CATEGORY_ORDER,
     aggregate_to_cells,
@@ -164,7 +164,7 @@ def test_category_code_order():
 def test_summary_path_selects_period():
     from pathlib import Path
 
-    from plot_risk_surface import _summary_path
+    from src.report.risk_surface_batch import _summary_path
 
     data = Path("/x/data")
     assert _summary_path(data, "_base", "main").name == "data_summary_desagregado_base.csv"

@@ -27,9 +27,10 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
-from plot_risk_surface import _discover_segments, _load_unit, _reporting_supersegments
-from src import presentation_charts as pc
-from src.risk_surface import aggregate_to_cells, build_risk_surface_figure, classify_cells
+from src.report import presentation_charts as pc
+from src.report.consolidation import _oot_counts_text
+from src.report.risk_surface import aggregate_to_cells, build_risk_surface_figure, classify_cells
+from src.report.risk_surface_batch import _discover_segments, _load_unit, _reporting_supersegments
 
 NAVY = RGBColor(0x2C, 0x3E, 0x50)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
@@ -345,11 +346,9 @@ def _recommendation_bullets(total, bt):
             )
         )
     if bt is not None and not bt.empty and "drift_flag" in bt.columns:
-        vc = bt["drift_flag"].value_counts().to_dict()
         out.append(
             (
-                f"Out-of-time validation: {vc.get('OK', 0)} OK, {vc.get('INCONCLUSIVE', 0)} inconclusive, "
-                f"{vc.get('DRIFT', 0)} drift across {len(bt)} backtested segments (noise-aware).",
+                f"Out-of-time validation: {_oot_counts_text(bt)} across {len(bt)} segments in the backtest (noise-aware).",
                 GREY,
             )
         )

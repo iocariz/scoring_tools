@@ -79,7 +79,7 @@ uv run python main.py [OPTIONS]
 | `--base-only` | | Run only the base scenario (skip pessimistic/optimistic); still runs optimization (unlike `--baseline`) |
 | `--skip-dq-checks` | | Skip data quality checks |
 | `--log-file PATH` | | Capture logs to a file (DEBUG level) in addition to the console |
-| `--resimulate R [R ...]` | | Resimulation mode: skip data loading/preprocessing/training/optimization, reload cached artifacts, and re-run scenario analysis at the given risk target(s) in % (e.g. `--resimulate 0.8 1.2 1.6`) |
+| `--resimulate R [R ...]` | | Resimulation mode: skip data loading/preprocessing/training/optimization, reload cached artifacts, and re-run scenario analysis at the given risk target(s) in % (e.g. `--resimulate 0.8 1.2 1.6`). Refused if the effective config of the full run (CLI overrides such as `--baseline` included) differs in anything but the risk targets, `log_level`, `base_scenario_only` or `dq_allow_warnings` — re-run the full pipeline instead |
 
 **Examples:**
 
@@ -236,7 +236,7 @@ uv run python dashboard.py [OPTIONS]
 |:-----|:------|:------------|
 | `--output DIR` | | Output location (auto-detects structure) |
 | `--segment NAME` | `-s` | Initial segment to display |
-| `--host HOST` | | Bind address (default: `127.0.0.1`, loopback only). Binding to a non-localhost address requires the `DASHBOARD_AUTH_USER` / `DASHBOARD_AUTH_PASS` env vars (HTTP Basic Auth, enforced by `src/web_auth.py`) |
+| `--host HOST` | | Bind address (default: `127.0.0.1`, loopback only). Binding to a non-localhost address requires the `DASHBOARD_AUTH_USER` / `DASHBOARD_AUTH_PASS` env vars (HTTP Basic Auth, enforced by `src/report/web_auth.py`) |
 | `--port PORT` | `-p` | Port (default: `8050`) |
 | `--debug` | | Debug mode (refused on non-localhost binds unless `DASHBOARD_DEBUG_ALLOWED=1`) |
 
@@ -258,7 +258,7 @@ uv run python interactive_allocator.py [OPTIONS]
 
 ## Pipeline Phases
 
-When `main.py` runs, the pipeline executes these phases sequentially:
+Each segment runs these phases sequentially in `src/pipeline/segment_runner.run_pipeline` — called by `main.py` for a single segment and once per segment by `run_batch.py` (via `src/pipeline/batch.py`):
 
 ### Phase 1: Configuration
 
@@ -282,6 +282,7 @@ Trains a polynomial surface model on the score grid (uses the first 2 variables 
 
 - **Feature sets tested**: for the 2-variable grid — `simple` (2 features), `base` (3: + interaction), `polynomial` (+ squared/cubic terms), `full`. For N > 2 variables, `PolynomialFeatures`-derived sets at `degree_1` / `degree_2` / `degree_3`. The simplest set within one SE of the best CV RMSE is chosen.
 - **Estimators evaluated**: `LinearRegression`, `Ridge`, `Lasso`, `ElasticNet`, `TweedieGLM`, `XGBoost`, `LightGBM` (via Optuna hyperparameter tuning). A two-part `HurdleRegressor` is available as an **opt-in** candidate (`model_hurdle_per_loan = true`, default off): it is trained on **per-loan** data — where the default indicator has real zero mass — with exposure-weighted severity, and scored on the same bin-level CV RMSE as the other models. On the bin-aggregated target it would degenerate to plain Ridge/Lasso, so it is not offered by default; it is also skipped automatically when the per-loan zero mass is degenerate (∉ [2%, 99.9%]).
+- **Training rows**: booked loans with the model features and the selected target's outcome pair (`todu_30ever_h6` / `todu_amt_pile_h6` for b2; the sparse-by-design HRI pair is not required). Other indicators (H3, `oa_amt_h0`, …) are summed with missing values skipped and never drop a loan.
 - **Cross-Validation Strategy**:
   - **Feature Selection & Tuning**: Uses 5-Fold Cross-Validation. *Crucially, validation folds are physically split on the raw unaggregated data first*. Aggregation and outlier filtering are then performed independently on the train and validation sets to prevent target leakage.
   - **Selection Metric**: Models and feature sets are ranked by weighted CV RMSE. The **one-standard-error rule** is applied relative to the lowest mean RMSE, selecting the simplest eligible candidate. CV R² is reported for diagnostics where available, but it is not the primary selector.
@@ -299,6 +300,9 @@ Trains a polynomial surface model on the score grid (uses the first 2 variables 
 2. **KPI Calculation**: For each solution computes production (`oa_amt_h0`), risk (`b2_ever_h6`), swap-in, and swap-out metrics.
 3. **Reject Inference** (optional): Adjusts predicted risk for score-rejected bins based on per-bin acceptance rates, with configurable parceling method (linear/power/sigmoid), optional Bayesian smoothing, and monotonicity enforcement.
 4. **Pareto Frontier**: Identifies non-dominated solutions (maximum production for each risk level).
+5. **Fixed cutoffs / baseline**: skip the MILP; the prescribed (or accept-all) mask goes through the same `evaluate_solution` KPI path, for any number of variables.
+
+If no risk target is feasible the segment stops with an explicit error naming the constraints to relax — there is no fallback optimizer.
 
 ### Phase 6: Scenario Analysis
 
@@ -359,7 +363,7 @@ A complementary 3-month metric (**b2_ever_h3**) uses `multiplier_h3 = 4` and the
 
 Risk is always non-negative (clipped at 0). Division by zero exposure yields NaN, indicating cells with no volume.
 
-**Risk evidence gate (audit F8).** Optimization only accepts cells with a finite, non-negative numerator and positive, finite exposure for the selected risk indicator. A cell with production but no usable risk outcomes is forced to reject; its production remains in the source summaries. This applies to MILP, GA and frontier fallbacks. Conflicting must-accept floors and fixed cutoffs fail explicitly. Measured zero-default cells remain eligible. Baseline mode still reports the existing book as-is.
+**Risk evidence gate (audit F8).** Optimization only accepts cells with a finite, non-negative numerator and positive, finite exposure for the selected risk indicator. A cell with production but no usable risk outcomes is forced to reject; its production remains in the source summaries. This applies to the MILP and its last-resort floor/upper-bound frontier rows. Conflicting must-accept floors and fixed cutoffs fail explicitly. Measured zero-default cells remain eligible. Baseline mode still reports the existing book as-is.
 
 ### Harmonized Risk Indicator (HRI)
 
@@ -370,7 +374,7 @@ hri_h6 = h_num_h6 / h_den_h6        (no multiplier)
 hri_h3 = h_num_h3 / h_den_h3
 ```
 
-The `h_*` source columns are **optional**: present in newer extracts, absent in older ones. When missing, they are stripped with one warning and HRI simply doesn't appear (registry + fail-soft gates in `src/risk_indicators.py`). Repesca/swap-in HRI shows "—" when no model fills it — rejected loans carry no HRI outcomes.
+The `h_*` source columns are **optional**: present in newer extracts, absent in older ones. When missing, they are stripped with one warning and HRI simply doesn't appear (registry + fail-soft gates in `src/core/risk_indicators.py`). Repesca/swap-in HRI shows "—" when no model fills it — rejected loans carry no HRI outcomes.
 
 #### Selecting the indicator to optimize
 
@@ -386,7 +390,7 @@ Key points:
 
 - `optimum_risk` (b2 units, ×7 multiplier) and `optimum_hri` (plain ratio) are **separate fields on different scales** — never reuse one as the other. `risk_step` and `--resimulate` targets follow the *selected* indicator's units.
 - In hri mode the MILP constraint, Pareto ordering and scenario selection run on `hri_h6`; an HRI model pair (rate + denominator) trains alongside the b2 models to fill repesca cells, and reject-inference uplift + stress apply to `h_num_h6` exactly as they do to the b2 numerator. Both indicators stay reported.
-- Hard guardrails (never silent degradation): missing `h_*` columns → load error; `--model-path`/`--reuse-models` refused; GA/legacy fallbacks refused; the MR period keeps the frozen main mask; b2-basis bootstrap/selection CIs are skipped with a warning (HRI has no CI yet).
+- Hard guardrails (never silent degradation): missing `h_*` columns → load error; `--model-path`/`--reuse-models` refused; `run_ri_optimizer = true` is supported since 2026-12-07 (its trials solve and calibrate on the HRI pair, as the final run does); the MR period keeps the frozen main mask; b2-basis bootstrap/selection CIs are skipped with a warning (HRI has no CI yet).
 - Governance: the knob and target are recorded in run lineage and the workbook's assumptions registry; flipping `risk_indicator` changes cutoffs and requires validation like any Expert toggle.
 
 ### N-Dimensional Binning
@@ -638,11 +642,9 @@ Two optional constraints limit the contribution of repesca to the optimized port
 
 Both are added as inequality rows alongside risk and monotonicity constraints. When `None`, the MILP behaves as before. If too tight, the solver returns infeasible.
 
-#### Solver and Fallbacks
+#### Solver and Infeasibility
 
-The MILP is solved using `scipy.optimize.milp` with a configurable time limit (default 30 seconds). If infeasible, the system falls back to:
-- **Genetic algorithm** (N > 2 variables) via `pymoo` — near-optimal Pareto frontiers
-- **Legacy enumeration** (2 variables) — brute-force evaluation of all monotonic combinations
+The MILP is solved using `scipy.optimize.milp` (HiGHS) with a configurable time limit (default 30 seconds). There is no fallback optimizer (the GA and the 2-variable brute-force enumeration were removed in 2026-10): when no risk target is feasible, the segment fails with a `RuntimeError` that names the active constraints (cell pins, `min_accepted_bin_by_variable`, swap-in caps, cutoff ordering) so the analyst can loosen one and re-run.
 
 **Output Translation**: `mask_to_cutoffs()` translates the binary vector `x` back into actionable business rules. For 2D grids, it determines the maximum accepted external score bin per internal score bin. For N>2 grids, it returns: `_cells` (lossless cell-level dict preserving the full mask), `_marginal_{var}` (per-dimension acceptance), and conditional cutoffs for the last dimension.
 
@@ -677,13 +679,15 @@ Three operating points are selected from the Pareto frontier:
 
 For each scenario, the system generates cutoff summaries, bootstrap confidence intervals, MR validation, and stability metrics.
 
+By default a scenario takes the highest-production frontier point whose **point** risk is within the target. With `selection_risk_basis = "ci_upper"` (Expert, default off) the candidate's bootstrap risk **CI upper bound** must be within the target instead. When no candidate qualifies (or the bootstrap is unavailable) the point rule is applied with a warning, and the scenario summary records `selection_basis_requested`, `selection_basis_applied` and `ci_upper_feasible = False`; the segment report shows a "CI-upper selection NOT applied" banner and the consolidated workbook lists the affected segments. `Feasible` alone only means the point risk met the target.
+
 ### Out-of-Time Validation (MR Period)
 
 When a separate validation period is configured, the system validates the selected cutoffs on data not used during optimization.
 
 #### Risk Source Priority
 
-For each bin, the pipeline selects a risk estimate by evaluating these conditions **in order — first match wins** (`np.select` over `[mature MR H6, extrapolable H3]`, with two fallbacks; `src/mr_pipeline.py`):
+For each bin, the pipeline selects a risk estimate by evaluating these conditions **in order — first match wins** (`np.select` over `[mature MR H6, extrapolable H3]`, with two fallbacks; `src/analysis/mr_pipeline.py`):
 
 | Priority | Source | Condition | Method |
 |:---------|:-------|:----------|:-------|
@@ -693,6 +697,19 @@ For each bin, the pipeline selects a risk estimate by evaluating these condition
 | 4 | `model_fallback` | Bin absent from the main period (`b2_main` is NaN) with no usable MR H6 or H3 | Inferred via the trained risk model |
 
 Note that **observed mature MR H6 takes precedence over H3 extrapolation** — extrapolation only fills bins where direct H6 evidence is still too thin. Each bin's selected source is logged in the `risk_source` column for auditability.
+
+#### Account-Level Reconstruction (tiers)
+
+The MR risk surface is then rebuilt per booked account by maturity (`_assign_tiered_risk`), and the account numerators are re-aggregated per cell:
+
+| Tier | Accounts | Risk |
+|:-----|:---------|:-----|
+| 1 | Seasoned ≥ `mr_maturity_months` with observed H6 | Their actual H6 numerator and exposure |
+| 2 | Seasoned ≥ 3 months (but < `mr_maturity_months`) with observed H3, in a bin whose H3 passes the reliability gate | Bin H3→H6 forecast allocated to the accounts (below) |
+| 3 | Other booked accounts with a per-bin rate | The bin's risk from the priority table above |
+| 4 | Still unresolved | Model fallback |
+
+For tier 2 the curve is evaluated **once per bin**, on the cohort's Σnum/Σden H3: `t = max(extrapolate(H3_bin), H3_bin)` (H6 ≥ H3 floor at the bin level). Each account then gets `H3_account × t / (oa-weighted mean of account H3)`. The H6 exposure of these accounts is pro-rated by `oa_amt` within the bin, so the reconstructed bin rate equals `t` whatever the mix of H3 and H6 exposures, while accounts keep their relative risk. (Until 2026-10-31 each account's sparse H3 went through the curve individually — a nonlinear curve averaged over accounts does not reproduce the curve at the bin H3 — and even the linear ratio drifted with the defaulters' `oa`/H3-exposure mix.)
 
 #### H3 → H6 Extrapolation
 
@@ -993,7 +1010,7 @@ Two complementary rejection rates are reported side by side, both €-weighted o
 | **Rejection Rate (%)** | final **rejected** status (booked-status basis) | Actual = everything rejected; Optimum = fails the new cutoff **or** is a non-score rejection that stays out regardless of score |
 | **System Rejection Rate (%)** | upstream scoring-system decision `se_decision_id == ko` | Actual = system KOs; Optimum simulates the new cutoff: below-cutoff `ok`/`rv` → `KO`, above-cutoff `ko` with reason `09-score` → `OK`, above-cutoff non-score `ko` stays `KO` |
 
-System Rejection Rate tracks what the **scoring system** declines rather than what was finally booked, so it isolates the score policy from downstream booking effects. It appears wherever Rejection Rate does: the Executive Summary KPI cards (next to Rejection Rate), the Scenario Overview and Top Segment Opportunities tables, every per-segment RP sheet, and both HTML reports (Main + MR, Actual + simulated). Computed from the loan-level audit table in `src/audit.py`; falls back gracefully (no value) when `se_decision_id` is unavailable.
+System Rejection Rate tracks what the **scoring system** declines rather than what was finally booked, so it isolates the score policy from downstream booking effects. It appears wherever Rejection Rate does: the Executive Summary KPI cards (next to Rejection Rate), the Scenario Overview and Top Segment Opportunities tables, every per-segment RP sheet, and both HTML reports (Main + MR, Actual + simulated). Computed from the loan-level audit table in `src/analysis/audit.py`; falls back gracefully (no value) when `se_decision_id` is unavailable.
 
 ### Bootstrap Confidence Intervals
 
@@ -1014,7 +1031,7 @@ Cells observed in fewer than 2 folds receive NaN intervals. Results are saved to
 Individual cells can be pinned as forced-accept or forced-reject before re-optimization. The MILP solver enforces these by setting `lb = ub = value` for pinned cells, while monotonicity and risk constraints remain active. If the constraints are contradictory, the solver returns `None`.
 
 Available through:
-- **`solve_with_fixed_cells()`** in `src/optimization_utils.py` for programmatic use.
+- **`solve_with_fixed_cells()`** in `src/optimize/optimization_utils.py` for programmatic use.
 - **Pin Mode** in the dashboard Cutoff Explorer: click cells to cycle through unpinned → accept → reject → unpinned, then re-optimize.
 
 ### Baseline Mode
@@ -1498,59 +1515,72 @@ new_efx_clus = [5, 6, 8]
 | `generate_presentation.py` | Methodology presentation (.pptx / .pdf) — how the pipeline works |
 | `dashboard.py` | Interactive Dash results dashboard |
 | `interactive_allocator.py` | Interactive allocation dashboard |
-| `gradio_dashboard.py` | Gradio web UI for results exploration |
 
 #### Pipeline Orchestration (`src/pipeline/`)
 
 | Module | Purpose |
 |:-------|:--------|
+| `segment_runner.py` | `run_pipeline` (one segment end to end, called by `main.py` and the batch) and `run_resimulation` |
+| `batch.py` | Supersegment model training and sequential/parallel segment runs (called by `run_batch.py`) |
+| `batch_config.py` | Load/merge `config.toml` + `segments.toml`, inject learned bin edges, topological order, write `config_segment.toml` |
 | `config_loader.py` | Config loading, validation, and annual coefficient computation |
 | `preprocessing.py` | Orchestrates DQ checks, filtering, binning, stress factor (global/per-bin/disabled), transformation rate (global/per-bin) |
 | `inference.py` | Orchestrates model training or loading |
 | `optimization.py` | Orchestrates optimization, scenario analysis, MR, stability |
 
-#### Core Modules (`src/`)
+#### Core Modules (`src/<package>/`)
+
+Layered packages `core` → `data` → `model` → `optimize` → `analysis` → `governance` → `report`, with `pipeline/` orchestrating them; no import cycles. Root scripts are thin CLIs over these modules.
 
 | Module | Purpose |
 |:-------|:--------|
-| `config.py` | `PreprocessingSettings` (Pydantic) and `OutputPaths` definitions |
-| `data_manager.py` | SAS data loading and column standardization |
-| `data_quality.py` | Schema validation, outlier detection, quality checks |
-| `preprocess_improved.py` | Date/segment filtering, feature engineering, binning (quantile and optimization-aware) |
-| `inference_optimized.py` | Model training pipeline with feature selection and CV |
-| `models.py` | Variable transformations and risk calculations |
-| `estimators.py` | Custom estimators: `HurdleRegressor`, `TweedieGLM` |
-| `optuna_tuning.py` | Optuna hyperparameter tuning for tree and linear models |
-| `persistence.py` | Model serialization with metadata (save/load) |
-| `optimization_utils.py` | `CellGrid`, MILP solver, Pareto filtering, `mask_to_cutoffs`, fixed-cell constraints |
-| `sensitivity.py` | Sensitivity analysis, risk perturbation, cell flip thresholds, marginal impact |
-| `reject_inference.py` | Acceptance rate computation, parceling (linear/power/sigmoid), Bayesian smoothing, monotonicity enforcement, per-bin confidence |
-| `reject_inference_optimizer.py` | Grid search and Optuna TPE optimization over RI parameters, power-corrected calibration, MR out-of-time validation |
-| `mr_pipeline.py` | MR period validation and metrics |
-| `stability.py` | PSI/CSI drift detection |
-| `trends.py` | Monthly metrics aggregation and anomaly detection |
-| `audit.py` | Record-level classification (keep/swap-in/swap-out/rejected) |
-| `consolidation.py` | Multi-segment aggregation and consolidated reporting |
-| `lineage.py` | Data lineage / provenance capture (M2): data SHA-256, git, config hash, assumptions |
-| `backtest.py` | Out-of-time backtest of frozen cutoffs (M4): `load_frozen_policy`, `apply_policy`, realized metrics + noise-aware drift flag |
-| `reproducibility.py` | Golden-numbers reproducibility (M5): `Headline`, `extract_headline`, `compare_headline` |
-| `policy_registry.py` | Policy registry + champion/challenger: `PolicyEntry`, registry I/O, `compare_policies` (reuses M4/M5) |
-| `risk_surface.py` | Continuous 3D risk surfaces: `classify_cells`, `aggregate_to_cells` (one category per cell), `build_risk_surface_figure` |
-| `presentation_charts.py` | Management summary charts (matplotlib) + 2D heatmap + 3D PNG export for the results deck |
-| `global_optimizer.py` | MILP and greedy global portfolio allocation |
-| `portfolio_owner.py` | Policy/cutoff tables and allocation constraint narratives for `run_allocation.py` |
-| `metrics.py` | Gini, lift, precision-recall, ROC, DeLong test |
-| `plots.py` | `RiskProductionVisualizer` and Plotly chart generation |
-| `styles.py` | Consistent plot styling and color palette |
-| `utils.py` | `calculate_b2_ever_h6`, `extrapolate_h3_to_h6`, `fit_h3_extrapolation_curve`, bootstrap CI, cutoff summary generation |
-| `constants.py` | Enums (`StatusName`, `RejectReason`, `Columns`), numeric defaults (`DEFAULT_N_BOOTSTRAPS`, `DEFAULT_SENSITIVITY_LEVELS`) |
-| `schema.py` | Pandera data schema validators |
-| `alerts.py` | Alert generation for drift anomalies |
-| `reporting.py` | Self-contained per-segment HTML report rendering (Jinja2 + embedded Plotly), with HTML-escaping of user-influenced values |
-| `selection_bias.py` | Selection-bias diagnostics (Thorndike correction, reject-inference Gini, score discriminance on the rejected population) |
-| `selection_bias_plots.py` | Plotting helpers for the selection-bias analysis |
-| `dashboard_data.py` | Shared data-loading / path-resolution helpers used by `dashboard.py` and `gradio_dashboard.py` (segment/scenario discovery, coefficient parsing) |
-| `web_auth.py` | HTTP Basic Auth + bind-policy enforcement for the web dashboards (`enforce_bind_auth_policy`) |
+| `core/config.py` | `PreprocessingSettings` (Pydantic) and `OutputPaths` definitions |
+| `data/data_manager.py` | SAS data loading and column standardization |
+| `data/data_quality.py` | Schema validation, outlier detection, quality checks |
+| `data/preprocess_improved.py` | Date/segment filtering, feature engineering, binning (quantile and optimization-aware) |
+| `model/inference_optimized.py` | Model training pipeline with feature selection and CV |
+| `model/models.py` | Variable transformations and risk calculations |
+| `model/estimators.py` | Custom estimators: `HurdleRegressor`, `TweedieGLM` |
+| `model/optuna_tuning.py` | Optuna hyperparameter tuning for tree and linear models |
+| `model/persistence.py` | Model serialization with metadata (save/load) |
+| `optimize/optimization_utils.py` | `CellGrid`, MILP solver, Pareto filtering, `mask_to_cutoffs`, fixed-cell constraints |
+| `analysis/sensitivity.py` | Sensitivity analysis, risk perturbation, cell flip thresholds, marginal impact |
+| `optimize/reject_inference.py` | Acceptance rate computation, parceling (linear/power/sigmoid), Bayesian smoothing, monotonicity enforcement, per-bin confidence |
+| `optimize/reject_inference_optimizer.py` | Grid search and Optuna TPE optimization over RI parameters, power-corrected calibration, MR out-of-time validation |
+| `analysis/mr_pipeline.py` | MR period validation and metrics |
+| `analysis/stability.py` | PSI/CSI drift detection |
+| `analysis/trends.py` | Monthly metrics aggregation and anomaly detection |
+| `analysis/audit.py` | Record-level classification (keep/swap-in/swap-out/rejected) |
+| `report/consolidation.py` | Multi-segment aggregation and consolidated reporting |
+| `governance/lineage.py` | Data lineage / provenance capture (M2): data SHA-256, git, config hash, assumptions |
+| `governance/backtest.py` | Out-of-time backtest of frozen cutoffs (M4): `load_frozen_policy`, `apply_policy`, realized metrics + noise-aware drift flag |
+| `governance/reproducibility.py` | Golden-numbers reproducibility (M5): `Headline`, `extract_headline`, `compare_headline` |
+| `governance/backtest_runner.py` | `backtest_all`: M4 backtest over every frozen segment (used by `run_backtest.py` and `run_batch.py`) |
+| `governance/policy_registry.py` | Policy registry + champion/challenger: `PolicyEntry`, registry I/O, `compare_policies` (reuses M4/M5) |
+| `report/risk_surface.py` | Continuous 3D risk surfaces: `classify_cells`, `aggregate_to_cells` (one category per cell), `build_risk_surface_figure` |
+| `report/risk_surface_batch.py` | Risk surfaces for every segment / reporting supersegment of a run |
+| `report/score_metrics.py` | Score discriminance report (used by `run_score_metrics.py`, `run_batch.py`, selection-bias analysis) |
+| `report/presentation_charts.py` | Management summary charts (matplotlib) + 2D heatmap + 3D PNG export for the results deck |
+| `optimize/global_optimizer.py` | MILP and greedy global portfolio allocation |
+| `optimize/portfolio_owner.py` | Policy/cutoff tables and allocation constraint narratives for `run_allocation.py` |
+| `model/metrics.py` | Gini, lift, precision-recall, ROC, DeLong test, score discriminance |
+| `report/plots.py` | `RiskProductionVisualizer` and Plotly chart generation |
+| `report/styles.py` | Consistent plot styling and color palette |
+| `core/utils.py` | `calculate_b2_ever_h6`, supersegment resolvers, `calculate_annual_coef`, `optimize_dtypes` |
+| `data/stress.py` | Global and per-bin stress factors |
+| `data/bin_learning.py` | Global and supersegment bin-edge learning for batch runs |
+| `model/training.py` | Dataset preparation (`process_dataset`) and CV helpers shared by model selection and Optuna |
+| `optimize/cutoff_summary.py` | Cell-level acceptance grids (`generate_cutoff_summary`, wide formatting, consolidation) |
+| `analysis/mr_extrapolation.py` | H3→H6 extrapolation: `extrapolate_h3_to_h6`, `fit_h3_extrapolation_curve` |
+| `analysis/bootstrap.py` | Bootstrap CIs for a fixed acceptance mask (booked + reject-inferred) |
+| `core/constants.py` | Enums (`StatusName`, `RejectReason`, `Columns`), numeric defaults (`DEFAULT_N_BOOTSTRAPS`, `DEFAULT_SENSITIVITY_LEVELS`) |
+| `core/schema.py` | Pandera data schema validators and `DataValidationError` |
+| `analysis/alerts.py` | Alert generation for drift anomalies |
+| `report/reporting.py` | Self-contained per-segment HTML report rendering (Jinja2 + embedded Plotly), with HTML-escaping of user-influenced values |
+| `analysis/selection_bias.py` | Selection-bias diagnostics (Thorndike correction, reject-inference Gini, score discriminance on the rejected population) |
+| `report/selection_bias_plots.py` | Plotting helpers for the selection-bias analysis |
+| `report/dashboard_data.py` | Shared data-loading / path-resolution helpers used by `dashboard.py` and `interactive_allocator.py` (segment/scenario discovery, coefficient parsing) |
+| `report/web_auth.py` | HTTP Basic Auth + bind-policy enforcement for the web dashboards (`enforce_bind_auth_policy`) |
 
 ---
 

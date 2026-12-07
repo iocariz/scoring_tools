@@ -8,324 +8,21 @@ import pandas as pd
 import pytest
 from loguru import logger
 
-from src.optimization_utils import (
+from src.optimize.optimization_utils import (
     CellGrid,
     _build_monotonicity_constraints,
-    _ga_pareto_fallback,
     _validate_nd_cutoff_structure,
     _warn_unenforceable_swapin_caps,
     add_bin_columns,
     classify_by_mask,
     create_fixed_cutoff_mask,
-    create_fixed_cutoff_solution,
     decode_mask,
     evaluate_solution,
-    get_fact_sol,
-    kpi_of_fact_sol,
     mask_to_cutoffs,
     milp_solve_cutoffs,
     pareto_keep_indices,
     trace_pareto_frontier,
 )
-
-# =============================================================================
-# create_fixed_cutoff_solution Tests
-# =============================================================================
-
-
-class TestCreateFixedCutoffSolution:
-    """Tests for the create_fixed_cutoff_solution utility function."""
-
-    def test_basic_fixed_cutoff(self):
-        """Test creating a fixed cutoff solution."""
-        fixed_cutoffs = {
-            "sc_octroi_new_clus": [1.0, 2.0, 3.0, 4.0],
-            "new_efx_clus": [2, 2, 3, 4],
-        }
-        variables = ["sc_octroi_new_clus", "new_efx_clus"]
-        values_var0 = [1.0, 2.0, 3.0, 4.0]
-
-        result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-        # Check structure
-        assert "sol_fac" in result.columns
-        assert result["sol_fac"].iloc[0] == 0
-        assert len(result) == 1
-
-        # Check cutoff values
-        assert result[1.0].iloc[0] == 2
-        assert result[2.0].iloc[0] == 2
-        assert result[3.0].iloc[0] == 3
-        assert result[4.0].iloc[0] == 4
-
-    def test_fixed_cutoff_with_integers(self):
-        """Test with integer bin values."""
-        fixed_cutoffs = {
-            "var0": [1, 2, 3],
-            "var1": [5, 6, 7],
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1, 2, 3]
-
-        result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-        assert len(result) == 1
-        assert result[1.0].iloc[0] == 5
-        assert result[2.0].iloc[0] == 6
-        assert result[3.0].iloc[0] == 7
-
-    def test_missing_variable_raises_error(self):
-        """Test that missing variable raises ValueError."""
-        fixed_cutoffs = {
-            "sc_octroi_new_clus": [1.0, 2.0, 3.0],
-            # missing new_efx_clus
-        }
-        variables = ["sc_octroi_new_clus", "new_efx_clus"]
-        values_var0 = [1.0, 2.0, 3.0]
-
-        with pytest.raises(ValueError, match="must contain both variables"):
-            create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-    def test_length_mismatch_raises_error(self):
-        """Test that mismatched lengths raise ValueError."""
-        fixed_cutoffs = {
-            "var0": [1.0, 2.0, 3.0],
-            "var1": [2, 3],  # Wrong length
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1.0, 2.0, 3.0]
-
-        with pytest.raises(ValueError, match="Length mismatch"):
-            create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-    def test_single_bin(self):
-        """Test with single bin."""
-        fixed_cutoffs = {
-            "var0": [1.0],
-            "var1": [5],
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1.0]
-
-        result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-        assert len(result) == 1
-        assert result[1.0].iloc[0] == 5
-
-    def test_monotonicity_warning(self):
-        """Test that non-monotonic cutoffs trigger warning (captured via loguru sink)."""
-        from io import StringIO
-
-        # Add a temporary sink to capture logs
-        log_capture = StringIO()
-        handler_id = logger.add(log_capture, format="{message}", level="WARNING")
-
-        try:
-            fixed_cutoffs = {
-                "var0": [1.0, 2.0, 3.0, 4.0],
-                "var1": [5, 3, 4, 6],  # Non-monotonic: 5 -> 3 decreases
-            }
-            variables = ["var0", "var1"]
-            values_var0 = [1.0, 2.0, 3.0, 4.0]
-
-            result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-            # Should succeed but log warning
-            assert len(result) == 1
-            log_output = log_capture.getvalue()
-            assert "Non-monotonic cutoffs detected" in log_output
-        finally:
-            logger.remove(handler_id)
-
-    def test_monotonicity_strict_raises_error(self):
-        """Test that non-monotonic cutoffs raise error in strict mode."""
-        fixed_cutoffs = {
-            "var0": [1.0, 2.0, 3.0],
-            "var1": [5, 3, 4],  # Non-monotonic
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1.0, 2.0, 3.0]
-
-        with pytest.raises(ValueError, match="Non-monotonic cutoffs"):
-            create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0, strict_validation=True)
-
-    def test_monotonicity_inverted(self):
-        """Test monotonicity with inv_var1=True (cutoffs should decrease)."""
-        from io import StringIO
-
-        log_capture = StringIO()
-        handler_id = logger.add(log_capture, format="{message}", level="WARNING")
-
-        try:
-            # For inv_var1=True, cutoffs should be non-increasing
-            fixed_cutoffs = {
-                "var0": [1.0, 2.0, 3.0],
-                "var1": [5, 6, 7],  # Increasing - wrong for inv_var1
-            }
-            variables = ["var0", "var1"]
-            values_var0 = [1.0, 2.0, 3.0]
-
-            result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0, inv_var1=True)
-
-            assert len(result) == 1
-            log_output = log_capture.getvalue()
-            assert "Non-monotonic cutoffs detected" in log_output
-            assert "non-increasing" in log_output
-        finally:
-            logger.remove(handler_id)
-
-    def test_monotonicity_inverted_valid(self):
-        """Test valid monotonicity with inv_var1=True."""
-        from io import StringIO
-
-        log_capture = StringIO()
-        handler_id = logger.add(log_capture, format="{message}", level="WARNING")
-
-        try:
-            # For inv_var1=True, cutoffs should be non-increasing (valid case)
-            fixed_cutoffs = {
-                "var0": [1.0, 2.0, 3.0],
-                "var1": [7, 5, 3],  # Decreasing - correct for inv_var1
-            }
-            variables = ["var0", "var1"]
-            values_var0 = [1.0, 2.0, 3.0]
-
-            result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0, inv_var1=True)
-
-            assert len(result) == 1
-            log_output = log_capture.getvalue()
-            assert "Non-monotonic" not in log_output
-        finally:
-            logger.remove(handler_id)
-
-    def test_data_bounds_warning(self):
-        """Test warning when cutoffs are outside data range."""
-        from io import StringIO
-
-        log_capture = StringIO()
-        handler_id = logger.add(log_capture, format="{message}", level="WARNING")
-
-        try:
-            fixed_cutoffs = {
-                "var0": [1.0, 2.0, 3.0],
-                "var1": [5, 6, 15],  # 15 is outside range [1, 10]
-            }
-            variables = ["var0", "var1"]
-            values_var0 = [1.0, 2.0, 3.0]
-            values_var1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-
-            result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0, values_var1=values_var1)
-
-            assert len(result) == 1
-            log_output = log_capture.getvalue()
-            assert "outside data range" in log_output
-            assert "[15]" in log_output
-        finally:
-            logger.remove(handler_id)
-
-    def test_data_bounds_strict_raises_error(self):
-        """Test that out-of-bounds cutoffs raise error in strict mode."""
-        fixed_cutoffs = {
-            "var0": [1.0, 2.0],
-            "var1": [5, 20],  # 20 is outside range
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1.0, 2.0]
-        values_var1 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-
-        with pytest.raises(ValueError, match="outside data range"):
-            create_fixed_cutoff_solution(
-                fixed_cutoffs,
-                variables,
-                values_var0,
-                values_var1=values_var1,
-                strict_validation=True,
-            )
-
-    def test_bin_mismatch_strict_raises_error(self):
-        """Test that bin mismatch raises error in strict mode."""
-        fixed_cutoffs = {
-            "var0": [1.0, 2.0, 3.0],
-            "var1": [5, 6, 7],
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1.0, 2.0, 4.0]  # 4.0 instead of 3.0
-
-        with pytest.raises(ValueError, match="don't exactly match"):
-            create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0, strict_validation=True)
-
-    def test_valid_monotonic_cutoffs(self):
-        """Test that valid monotonic cutoffs don't trigger warnings."""
-        fixed_cutoffs = {
-            "var0": [1.0, 2.0, 3.0, 4.0],
-            "var1": [2, 3, 3, 5],  # Non-decreasing (equal is OK)
-        }
-        variables = ["var0", "var1"]
-        values_var0 = [1.0, 2.0, 3.0, 4.0]
-
-        # Should not raise or warn
-        result = create_fixed_cutoff_solution(fixed_cutoffs, variables, values_var0)
-
-        assert len(result) == 1
-        assert result[1.0].iloc[0] == 2
-        assert result[2.0].iloc[0] == 3
-        assert result[3.0].iloc[0] == 3
-        assert result[4.0].iloc[0] == 5
-
-
-# =============================================================================
-# get_fact_sol Tests
-# =============================================================================
-
-
-class TestGetFactSol:
-    def test_basic_generation(self):
-        values_var0 = [0.0, 1.0, 2.0]
-        values_var1 = [1.0, 2.0, 3.0]
-        result = get_fact_sol(values_var0, values_var1)
-        assert "sol_fac" in result.columns
-        assert len(result) > 0
-
-    def test_includes_zero_cut(self):
-        """0 should always be included as a possible cut value."""
-        values_var0 = [0.0, 1.0]
-        values_var1 = [1.0, 2.0]
-        result = get_fact_sol(values_var0, values_var1)
-        # Check that some solutions have 0 as a cut value
-        bin_cols = [c for c in result.columns if c != "sol_fac"]
-        has_zero = (result[bin_cols] == 0).any().any()
-        assert has_zero
-
-    def test_monotonicity_non_decreasing(self):
-        """All solutions should be monotonically non-decreasing."""
-        values_var0 = [0.0, 1.0, 2.0]
-        values_var1 = [1.0, 2.0, 3.0]
-        result = get_fact_sol(values_var0, values_var1, inv_var1=False)
-        bin_cols = [c for c in result.columns if c != "sol_fac"]
-        for _, row in result.iterrows():
-            vals = [row[c] for c in bin_cols]
-            assert vals == sorted(vals)
-
-    def test_monotonicity_non_increasing_inverted(self):
-        """With inv_var1=True, solutions should be non-increasing."""
-        values_var0 = [0.0, 1.0, 2.0]
-        values_var1 = [1.0, 2.0, 3.0]
-        result = get_fact_sol(values_var0, values_var1, inv_var1=True)
-        bin_cols = [c for c in result.columns if c != "sol_fac"]
-        for _, row in result.iterrows():
-            vals = [row[c] for c in bin_cols]
-            assert vals == sorted(vals, reverse=True)
-
-    def test_solution_count(self):
-        """Number of solutions should be C(n+k-1, k) where n=cut_values, k=n_bins."""
-        from math import comb
-
-        values_var0 = [0.0, 1.0]  # 2 bins
-        values_var1 = [1.0, 2.0]  # + 0 = 3 cut values
-        result = get_fact_sol(values_var0, values_var1)
-        # C(3+2-1, 2) = C(4,2) = 6
-        assert len(result) == comb(3 + 2 - 1, 2)
-
 
 # =============================================================================
 # Helper: create synthetic data_summary_desagregado
@@ -753,7 +450,7 @@ class TestMILPSolver:
         construction; recovering it beats dropping the frontier point."""
         from types import SimpleNamespace
 
-        from src import optimization_utils as ou
+        from src.optimize import optimization_utils as ou
 
         df = _make_summary_2d(2, 2)
         grid = CellGrid.from_summary(df, ["var0", "var1"])
@@ -769,7 +466,7 @@ class TestMILPSolver:
         """status==1 but no feasible incumbent (x is None) → None (point dropped)."""
         from types import SimpleNamespace
 
-        from src import optimization_utils as ou
+        from src.optimize import optimization_utils as ou
 
         df = _make_summary_2d(2, 2)
         grid = CellGrid.from_summary(df, ["var0", "var1"])
@@ -780,7 +477,7 @@ class TestMILPSolver:
         """status==2 (infeasible) → None regardless of any x attribute (only timeouts recover)."""
         from types import SimpleNamespace
 
-        from src import optimization_utils as ou
+        from src.optimize import optimization_utils as ou
 
         df = _make_summary_2d(2, 2)
         grid = CellGrid.from_summary(df, ["var0", "var1"])
@@ -831,72 +528,6 @@ class TestMILPSolver:
 
         for m in pareto_masks:
             assert m[phantom_idx] == 0
-
-
-# =============================================================================
-# GA fallback tests (mocked pymoo)
-# =============================================================================
-
-
-def _install_dummy_pymoo(monkeypatch):
-    """Install a minimal mock pymoo (optional dep) into sys.modules.
-
-    The dummy optimizer returns X=1 exactly where the upper variable bound
-    allows it (xu>0) — i.e. it respects variable bounds but knows nothing about
-    inequality constraints, leaving those to `_ga_pareto_fallback`'s post-hoc
-    feasibility checks."""
-    import types
-
-    class DummyGA:
-        def __init__(self, pop_size=100):
-            self.pop_size = pop_size
-
-    class DummyProblem:
-        def __init__(self, n_var, n_obj, n_ieq_constr, xl, xu):
-            self.n_var = n_var
-            self.n_obj = n_obj
-            self.n_ieq_constr = n_ieq_constr
-            self.xl = np.asarray(xl, dtype=float)
-            self.xu = np.asarray(xu, dtype=float)
-
-    def dummy_get_termination(*args, **kwargs):
-        return ("termination", args, kwargs)
-
-    def dummy_minimize(problem, algorithm, termination, seed=None, verbose=False):
-        X = (np.asarray(problem.xu) > 0).astype(float)
-
-        class Res:
-            pass
-
-        res = Res()
-        res.X = X
-        return res
-
-    monkeypatch.setitem(sys.modules, "pymoo", types.ModuleType("pymoo"))
-    monkeypatch.setitem(sys.modules, "pymoo.algorithms", types.ModuleType("pymoo.algorithms"))
-    monkeypatch.setitem(sys.modules, "pymoo.algorithms.soo", types.ModuleType("pymoo.algorithms.soo"))
-    monkeypatch.setitem(
-        sys.modules, "pymoo.algorithms.soo.nonconvex", types.ModuleType("pymoo.algorithms.soo.nonconvex")
-    )
-
-    ga_mod = types.ModuleType("pymoo.algorithms.soo.nonconvex.ga")
-    ga_mod.GA = DummyGA
-    monkeypatch.setitem(sys.modules, "pymoo.algorithms.soo.nonconvex.ga", ga_mod)
-
-    core_mod = types.ModuleType("pymoo.core")
-    monkeypatch.setitem(sys.modules, "pymoo.core", core_mod)
-
-    problem_mod = types.ModuleType("pymoo.core.problem")
-    problem_mod.Problem = DummyProblem
-    monkeypatch.setitem(sys.modules, "pymoo.core.problem", problem_mod)
-
-    optimize_mod = types.ModuleType("pymoo.optimize")
-    optimize_mod.minimize = dummy_minimize
-    monkeypatch.setitem(sys.modules, "pymoo.optimize", optimize_mod)
-
-    termination_mod = types.ModuleType("pymoo.termination")
-    termination_mod.get_termination = dummy_get_termination
-    monkeypatch.setitem(sys.modules, "pymoo.termination", termination_mod)
 
 
 class TestRiskEvidenceExclusions:
@@ -951,7 +582,7 @@ class TestRiskEvidenceExclusions:
             )
 
     def test_last_resort_frontier_cannot_restore_unmeasured_production(self, monkeypatch):
-        monkeypatch.setattr("src.optimization_utils.milp_solve_cutoffs", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.optimize.optimization_utils.milp_solve_cutoffs", lambda *args, **kwargs: None)
         frontier, _, masks = trace_pareto_frontier(
             self.summary(),
             ["a"],
@@ -965,113 +596,6 @@ class TestRiskEvidenceExclusions:
         assert not frontier.empty
         assert frontier.oa_amt_h0.max() == 300.0
         assert all(mask[2] == 0 and mask[0] == 1 for mask in masks)
-
-    def test_ga_fallback_respects_evidence_exclusions(self, monkeypatch):
-        _install_dummy_pymoo(monkeypatch)
-        grid = CellGrid.from_summary(self.summary(), ["a"])
-        frontier, _, masks = _ga_pareto_fallback(
-            grid,
-            [],
-            7.0,
-            ["oa_amt_h0", "todu_30ever_h6", "todu_amt_pile_h6"],
-            3,
-            show_progress=False,
-        )
-        assert not frontier.empty
-        assert all(mask.tolist() == [1, 1, 0] for mask in masks)
-        refused, _, refused_masks = _ga_pareto_fallback(
-            grid,
-            [],
-            7.0,
-            ["oa_amt_h0"],
-            3,
-            fixed_cells={2: 1},
-            show_progress=False,
-        )
-        assert refused.empty and not refused_masks
-
-
-class TestGAFallbackPhantomCells:
-    def test_phantom_cells_not_accepted_in_ga_fallback(self, monkeypatch):
-        """GA fallback must encode phantom/unobserved cells with xu=0.
-
-        `pymoo` is an optional dependency. This test mocks the minimal pymoo
-        surface so we can exercise `_ga_pareto_fallback` and ensure the returned
-        masks never accept phantom cells.
-        """
-        _install_dummy_pymoo(monkeypatch)
-
-        # --- Build a grid with exactly one phantom/unobserved cell ---
-        df = _make_summary_2d(2, 2)
-        df = df.iloc[:-1]
-        grid = CellGrid.from_summary(df, ["var0", "var1"])
-
-        phantom_idxs = np.where(~grid.observed)[0]
-        assert phantom_idxs.size == 1
-
-        indicators = ["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"]
-        pareto_df, grid_used, pareto_masks = _ga_pareto_fallback(
-            grid=grid,
-            inv_vars=[],
-            multiplier=7,
-            indicators=indicators,
-            n_points=3,
-        )
-
-        assert pareto_masks  # should find at least one feasible GA mask (mocked)
-        phantom_idxs_used = np.where(~grid_used.observed)[0]
-        assert phantom_idxs_used.size == 1
-        phantom_idx_used = int(phantom_idxs_used[0])
-
-        for m in pareto_masks:
-            assert m[phantom_idx_used] == 0
-
-
-class TestGAFallbackConstraints:
-    """Audit #36: the GA fallback must honor the same side constraints as the
-    MILP path — cell pins (fixed_cells) and swap-in caps — instead of silently
-    dropping them."""
-
-    def test_ga_fallback_respects_fixed_cell_pins(self, monkeypatch):
-        _install_dummy_pymoo(monkeypatch)
-        df = _make_summary_2d(2, 2)
-        grid = CellGrid.from_summary(df, ["var0", "var1"])
-        # Pin the RISKIEST cell (2,2) to rejected — monotonicity-compatible with
-        # accepting everything else, so feasible masks exist.
-        pinned = grid.cell_index[(2, 2)]
-
-        _, _, masks = _ga_pareto_fallback(
-            grid=grid,
-            inv_vars=[],
-            multiplier=7,
-            indicators=["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"],
-            n_points=3,
-            fixed_cells={pinned: 0},
-        )
-
-        assert masks
-        for m in masks:
-            assert m[pinned] == 0
-
-    def test_ga_fallback_enforces_swapin_production_cap(self, monkeypatch):
-        _install_dummy_pymoo(monkeypatch)
-        df = _make_summary_2d(2, 2)  # oa_amt_h0_rep = 20% of oa_amt_h0 per cell
-        grid = CellGrid.from_summary(df, ["var0", "var1"])
-        common = dict(
-            grid=grid,
-            inv_vars=[],
-            multiplier=7,
-            indicators=["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"],
-            n_points=3,
-        )
-
-        # Cap below the 20% swap-in share → every candidate violates → no masks.
-        _, _, masks_tight = _ga_pareto_fallback(**common, max_swapin_production_pct=10.0)
-        assert masks_tight == []
-
-        # Cap above the share → masks survive.
-        _, _, masks_loose = _ga_pareto_fallback(**common, max_swapin_production_pct=50.0)
-        assert masks_loose
 
 
 class TestLastResortRespectsPins:
@@ -1298,7 +822,7 @@ class TestParetoFrontier:
 
         call_state = {"i": 0}
 
-        import src.optimization_utils as optimization_utils_module
+        import src.optimize.optimization_utils as optimization_utils_module
 
         def fake_milp_solve_cutoffs(_grid, target_risk, inv_vars, multiplier, **kwargs):
             # First call returns the zero-denominator mask (NaN b2_ever_h6),
@@ -1503,35 +1027,6 @@ class TestAddBinColumns:
 
 
 # =============================================================================
-# GA Fallback Tests
-# =============================================================================
-
-
-class TestGAFallback:
-    def test_missing_pymoo_returns_empty(self):
-        """Without pymoo, GA fallback should return empty DataFrame gracefully."""
-        from src.optimization_utils import _ga_pareto_fallback
-
-        df = _make_summary_2d(2, 2)
-        grid = CellGrid.from_summary(df, ["var0", "var1"])
-
-        try:
-            import pymoo  # noqa: F401
-
-            pytest.skip("pymoo is installed, cannot test missing-pymoo path")
-        except ImportError:
-            result_df, result_grid, result_masks = _ga_pareto_fallback(
-                grid,
-                inv_vars=[],
-                multiplier=7,
-                indicators=["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"],
-                n_points=5,
-            )
-            assert result_df.empty
-            assert result_masks == []
-
-
-# =============================================================================
 # MILP fixed_cells Tests
 # =============================================================================
 
@@ -1660,7 +1155,7 @@ class TestClassifyByMask:
 class TestLearnQuantileBins:
     def test_basic_splitting_2_bins(self):
         """With max_bins=2, should produce edges at the median."""
-        from src.preprocess_improved import learn_quantile_bins
+        from src.data.preprocess_improved import learn_quantile_bins
 
         rng = np.random.RandomState(42)
         n = 2000
@@ -1676,7 +1171,7 @@ class TestLearnQuantileBins:
 
     def test_basic_splitting_3_bins(self):
         """With max_bins=3, should produce 4 edges at terciles."""
-        from src.preprocess_improved import learn_quantile_bins
+        from src.data.preprocess_improved import learn_quantile_bins
 
         rng = np.random.RandomState(42)
         n = 3000
@@ -1693,7 +1188,7 @@ class TestLearnQuantileBins:
 
     def test_missing_column_raises(self):
         """Should raise ValueError if required column is missing."""
-        from src.preprocess_improved import learn_quantile_bins
+        from src.data.preprocess_improved import learn_quantile_bins
 
         data = pd.DataFrame({"other": [1, 2, 3]})
         with pytest.raises(ValueError, match="Missing required columns"):
@@ -1701,63 +1196,11 @@ class TestLearnQuantileBins:
 
     def test_too_few_records_raises(self):
         """Should raise ValueError when data is too small."""
-        from src.preprocess_improved import learn_quantile_bins
+        from src.data.preprocess_improved import learn_quantile_bins
 
         data = pd.DataFrame({"income_t1_m": [100]})
         with pytest.raises(ValueError, match="only 1 valid records"):
             learn_quantile_bins(data, max_bins=2)
-
-
-# =============================================================================
-# learn_income_bins Tests (deprecated, kept for backward compat)
-# =============================================================================
-
-
-class TestLearnIncomeBins:
-    def test_basic_splitting(self):
-        """Should produce bin edges with splits between classes."""
-        from src.preprocess_improved import learn_income_bins
-
-        rng = np.random.RandomState(42)
-        n = 2000
-        income = np.concatenate([rng.normal(2000, 500, n // 2), rng.normal(5000, 500, n // 2)])
-        bad = np.concatenate([np.ones(n // 2), np.zeros(n // 2)])
-        data = pd.DataFrame({"income_t1_m": income, "early_bad": bad})
-
-        edges = learn_income_bins(data, max_bins=2, min_samples_leaf=100)
-        assert len(edges) == 3  # [-inf, threshold, inf]
-        assert edges[0] == -np.inf
-        assert edges[-1] == np.inf
-        # Threshold should be somewhere between the two distributions
-        assert 2500 < edges[1] < 4500
-
-    def test_max_bins_3(self):
-        """With max_bins=3, should produce 4 edges."""
-        from src.preprocess_improved import learn_income_bins
-
-        rng = np.random.RandomState(42)
-        n = 3000
-        income = np.concatenate(
-            [
-                rng.normal(1000, 200, n // 3),
-                rng.normal(3000, 200, n // 3),
-                rng.normal(6000, 200, n // 3),
-            ]
-        )
-        bad = np.concatenate([np.ones(n // 3), np.zeros(n // 3), np.zeros(n // 3)])
-        data = pd.DataFrame({"income_t1_m": income, "early_bad": bad})
-
-        edges = learn_income_bins(data, max_bins=3, min_samples_leaf=100)
-        assert len(edges) >= 3  # At least 3 edges (2 bins)
-        assert len(edges) <= 4  # At most 4 edges (3 bins)
-
-    def test_missing_column_raises(self):
-        """Should raise ValueError if required columns are missing."""
-        from src.preprocess_improved import learn_income_bins
-
-        data = pd.DataFrame({"other": [1, 2, 3]})
-        with pytest.raises(ValueError, match="Missing required columns"):
-            learn_income_bins(data)
 
 
 # =============================================================================
@@ -1768,7 +1211,7 @@ class TestLearnIncomeBins:
 class TestAssessBinningGini:
     def test_basic_gini(self):
         """Gini retention should be between 0 and 100%."""
-        from src.preprocess_improved import assess_binning_gini
+        from src.data.preprocess_improved import assess_binning_gini
 
         rng = np.random.RandomState(42)
         n = 1000
@@ -1787,7 +1230,7 @@ class TestAssessBinningGini:
 
     def test_single_class_target(self):
         """Should handle single-class target gracefully."""
-        from src.preprocess_improved import assess_binning_gini
+        from src.data.preprocess_improved import assess_binning_gini
 
         data = pd.DataFrame({"raw": [1, 2, 3], "binned": [1, 1, 2], "target": [0, 0, 0]})
         result = assess_binning_gini(data, "raw", "binned", "target")
@@ -2503,30 +1946,6 @@ class TestPhantomCellExclusion:
 
 
 # =============================================================================
-# Legacy enumeration limit
-# =============================================================================
-
-
-class TestLegacyEnumerationLimit:
-    """Tests for the hard limit on legacy 2-var combinatorial enumeration."""
-
-    def test_small_enumeration_succeeds(self):
-        """Small problem should work fine."""
-        values_var0 = [1.0, 2.0, 3.0]
-        values_var1 = [1.0, 2.0]
-        result = get_fact_sol(values_var0, values_var1)
-        assert len(result) > 0
-
-    def test_huge_enumeration_raises(self):
-        """Problem exceeding limit should raise RuntimeError."""
-        # 30 bins × 30 cutoff values → way over 500K
-        values_var0 = list(range(1, 31))
-        values_var1 = list(range(1, 31))
-        with pytest.raises(RuntimeError, match="Legacy enumeration"):
-            get_fact_sol(values_var0, values_var1)
-
-
-# =============================================================================
 # pareto_keep_indices Tests (audit #13 — shared canonical sweep)
 # =============================================================================
 
@@ -2607,59 +2026,6 @@ class TestParetoTieHandlingSort:
         )
 
 
-class TestInvVar1KpiSide:
-    """Audit #37: with variables[1] inverted (higher bin = safer), the KPI
-    evaluation must sum the var1 >= cutoff side — the old call sites defaulted
-    inv_var1=False and summed var1 <= cutoff, so the frontier KPIs described a
-    different policy than the audit/bootstrap/MR classification."""
-
-    def test_kpi_sums_geq_side_when_inverted(self):
-        df = _make_summary_2d(2, 3)
-        # one solution: cut var1 at 2 for both var0 bins
-        df_v = pd.DataFrame({"sol_fac": [0], 1: [2.0], 2: [2.0]})
-
-        kpi_inv = kpi_of_fact_sol(
-            df_v=df_v,
-            values_var0=[1, 2],
-            data_sumary_desagregado=df,
-            variables=["var0", "var1"],
-            indicadores=["oa_amt_h0"],
-            inv_var1=True,
-            multiplier=7,
-        )
-        expected_geq = df.loc[df["var1"] >= 2.0, "oa_amt_h0"].sum()
-        expected_leq = df.loc[df["var1"] <= 2.0, "oa_amt_h0"].sum()
-        assert expected_geq != expected_leq  # the two sides genuinely differ
-        assert kpi_inv["oa_amt_h0"].iloc[0] == pytest.approx(expected_geq)
-
-        # and the two directions partition the total at adjacent cuts
-        kpi_norm = kpi_of_fact_sol(
-            df_v=pd.DataFrame({"sol_fac": [0], 1: [1.0], 2: [1.0]}),
-            values_var0=[1, 2],
-            data_sumary_desagregado=df,
-            variables=["var0", "var1"],
-            indicadores=["oa_amt_h0"],
-            inv_var1=False,
-            multiplier=7,
-        )
-        total = df["oa_amt_h0"].sum()
-        assert kpi_norm["oa_amt_h0"].iloc[0] + kpi_inv["oa_amt_h0"].iloc[0] == pytest.approx(total)
-
-    def test_get_fact_sol_inverted_has_reject_all_sentinel(self):
-        """Under var1 >= cut, reject-the-whole-bin needs a sentinel ABOVE
-        max(var1); the old [0] sentinel meant accept-all under inversion and
-        reject-all was unrepresentable."""
-        values_var1 = [1.0, 2.0, 3.0]
-        df_v = get_fact_sol([1.0, 2.0], values_var1, inv_var1=True)
-        bin_cols = [c for c in df_v.columns if c != "sol_fac"]
-        assert df_v[bin_cols].values.max() == 4.0  # max(var1) + 1 sentinel present
-        # a full reject-all solution exists
-        assert (df_v[bin_cols] == 4.0).all(axis=1).any()
-        # normal direction keeps the 0 sentinel
-        df_n = get_fact_sol([1.0, 2.0], values_var1, inv_var1=False)
-        assert (df_n[[c for c in df_n.columns if c != "sol_fac"]] == 0.0).all(axis=1).any()
-
-
 # =============================================================================
 # TestWarnUnenforceableSwapinCaps — silent-skip guard for swap-in caps
 # =============================================================================
@@ -2703,35 +2069,6 @@ class TestWarnUnenforceableSwapinCaps:
 
 
 # =============================================================================
-# TestGAFallbackH3 — GA fallback must carry H3 KPI columns when multiplier_h3 set
-# =============================================================================
-
-
-class TestGAFallbackH3:
-    def _grid(self):
-        return CellGrid.from_summary(_make_summary_2d(2, 2), ["var0", "var1"])
-
-    # H3 raw columns are in `indicators` in the live config, so evaluate_solution sums them;
-    # b2_ever_h3 then appears only when multiplier_h3 is also passed (the fix).
-    _INDICATORS = ["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0", "todu_30ever_h3", "todu_amt_pile_h3"]
-
-    def test_ga_fallback_includes_h3_when_multiplier_h3_set(self, monkeypatch):
-        _install_dummy_pymoo(monkeypatch)
-        pareto_df, _, masks = _ga_pareto_fallback(
-            grid=self._grid(), inv_vars=[], multiplier=7, indicators=self._INDICATORS, n_points=3, multiplier_h3=4
-        )
-        assert masks
-        assert "b2_ever_h3" in pareto_df.columns  # H3 KPI no longer dropped in the GA path
-
-    def test_ga_fallback_omits_h3_without_multiplier_h3(self, monkeypatch):
-        _install_dummy_pymoo(monkeypatch)
-        pareto_df, _, _ = _ga_pareto_fallback(
-            grid=self._grid(), inv_vars=[], multiplier=7, indicators=self._INDICATORS, n_points=3
-        )
-        assert "b2_ever_h3" not in pareto_df.columns  # unchanged when H3 not requested
-
-
-# =============================================================================
 # TestMilpTimeoutLogging — timeout (status 1) logged distinctly from infeasible
 # =============================================================================
 
@@ -2743,7 +2080,7 @@ class TestMilpTimeoutLogging:
     def _run(self, monkeypatch, status):
         import logging
 
-        import src.optimization_utils as ou
+        import src.optimize.optimization_utils as ou
 
         class _Res:
             success = False
@@ -2776,3 +2113,117 @@ class TestMilpTimeoutLogging:
         mask, recs = self._run(monkeypatch, status=2)
         assert mask is None
         assert not any("time limit" in m for m in recs)
+
+
+class TestUnusableCellDoesNotAnchorMonotonicity:
+    """Audit 2026-11-27 A23: a cell with no usable risk evidence is pinned to reject by the solver
+    bounds, but it still sat in the monotonicity chains as a "safer" neighbour — so every cell
+    riskier than it was forced to reject too. Its rejection is a lack of evidence, not a risk
+    judgement; the chain must bridge over it, as it does over unobserved (phantom) cells (#22)."""
+
+    @staticmethod
+    def _grid(den: list[float]) -> CellGrid:
+        df = pd.DataFrame(
+            {
+                "a": [1, 2, 3, 4],
+                "oa_amt_h0": [100.0, 100.0, 100.0, 100.0],
+                "todu_30ever_h6": [1.0, 0.0, 1.0, 1.0],
+                "todu_amt_pile_h6": den,
+            }
+        )
+        return CellGrid.from_summary(df, ["a"])
+
+    def test_cells_riskier_than_an_unusable_one_can_still_be_accepted(self):
+        mask = milp_solve_cutoffs(self._grid([700.0, 0.0, 700.0, 700.0]), 2.0, [], 7.0)
+        assert mask.tolist() == [1, 0, 1, 1]  # was [1, 0, 0, 0], at any target
+
+    def test_unusable_cell_at_the_safe_end_does_not_reject_the_whole_grid(self):
+        mask = milp_solve_cutoffs(self._grid([0.0, 700.0, 700.0, 700.0]), 2.0, [], 7.0)
+        assert mask.tolist() == [0, 1, 1, 1]
+
+    def test_monotonicity_still_binds_across_the_gap(self):
+        """Bridging links the usable neighbours: 3 cannot be accepted without 1."""
+        grid = self._grid([700.0, 0.0, 700.0, 700.0])
+        grid.cell_data.loc[0, "todu_30ever_h6"] = 50.0  # cell 1 alone is at 50% risk
+        mask = milp_solve_cutoffs(grid, 2.0, [], 7.0)
+        # cells 3 and 4 alone would meet the target; they are rejected because 1 must be
+        assert mask is None or mask.tolist() == [0, 0, 0, 0]
+        without_link = milp_solve_cutoffs(self._grid([0.0, 0.0, 700.0, 700.0]), 2.0, [], 7.0)
+        assert without_link.tolist() == [0, 0, 1, 1]  # same cells, nothing safer left to bind them
+
+    def test_inverted_direction(self):
+        mask = milp_solve_cutoffs(self._grid([700.0, 700.0, 0.0, 700.0]), 2.0, ["a"], 7.0)
+        assert mask.tolist() == [1, 1, 0, 1]
+
+
+class TestRemapFixedCells:
+    """Audit 2026-11-27 A22: pins are stored as flat indices of the MAIN grid; the MR grid is
+    built from another cohort and orders/contains different cells."""
+
+    def test_pins_follow_their_coordinates_onto_another_grid(self):
+        from src.optimize.optimization_utils import remap_fixed_cells
+
+        base = {"oa_amt_h0": 1.0, "todu_30ever_h6": 0.0, "todu_amt_pile_h6": 700.0}
+        main = CellGrid.from_summary(
+            pd.DataFrame([{"a": 1, "b": 1, **base}, {"a": 1, "b": 2, **base}, {"a": 2, "b": 1, **base}]), ["a", "b"]
+        )
+        other = CellGrid.from_summary(
+            pd.DataFrame([{"a": 2, "b": 1, **base}, {"a": 1, "b": 1, **base}, {"a": 3, "b": 1, **base}]), ["a", "b"]
+        )
+        pins = {main.cell_index[(1, 1)]: 0, main.cell_index[(1, 2)]: 1, main.cell_index[(2, 1)]: 1}
+
+        remapped, missing = remap_fixed_cells(pins, main, other)
+
+        assert remapped == {other.cell_index[(1, 1)]: 0, other.cell_index[(2, 1)]: 1}
+        assert missing == 1  # (1, 2) does not exist on the other grid
+
+    def test_no_pins(self):
+        from src.optimize.optimization_utils import remap_fixed_cells
+
+        grid = CellGrid.from_summary(
+            pd.DataFrame({"a": [1], "oa_amt_h0": [1.0], "todu_30ever_h6": [0.0], "todu_amt_pile_h6": [1.0]}), ["a"]
+        )
+        assert remap_fixed_cells(None, grid, grid) == ({}, 0)
+        assert remap_fixed_cells({}, grid, grid) == ({}, 0)
+
+
+class TestMonotonicityViolationCount:
+    """A wall of cells without risk evidence can leave two usable cells unlinked in 2-D; the
+    solver does not force-reject for it, it reports it."""
+
+    @staticmethod
+    def _grid() -> CellGrid:
+        # (a, b) on a 3x2 grid; (1,2) and (2,1) have no risk evidence — the wall between (1,1) and (2,2)
+        rows = [
+            {"a": 1, "b": 1, "todu_30ever_h6": 50.0, "todu_amt_pile_h6": 700.0},
+            {"a": 1, "b": 2, "todu_30ever_h6": 0.0, "todu_amt_pile_h6": 0.0},
+            {"a": 2, "b": 1, "todu_30ever_h6": 0.0, "todu_amt_pile_h6": 0.0},
+            {"a": 2, "b": 2, "todu_30ever_h6": 1.0, "todu_amt_pile_h6": 700.0},
+        ]
+        return CellGrid.from_summary(pd.DataFrame(rows).assign(oa_amt_h0=100.0), ["a", "b"])
+
+    def test_counts_riskier_accepted_safer_rejected_pairs(self):
+        from src.optimize.optimization_utils import count_monotonicity_violations
+
+        grid = self._grid()
+        mask = np.zeros(grid.n_cells, dtype=int)
+        mask[grid.cell_index[(2, 2)]] = 1  # the riskier corner accepted, the safer (1,1) rejected
+
+        assert count_monotonicity_violations(mask, grid, []) == 3  # vs (1,1), (1,2) and (2,1)
+        usable = grid.usable_risk_mask("todu_30ever_h6", "todu_amt_pile_h6")
+        assert count_monotonicity_violations(mask, grid, [], among=usable) == 1
+        assert count_monotonicity_violations(mask, grid, ["a", "b"], among=usable) == 0  # inverted axes
+        assert count_monotonicity_violations(np.ones(grid.n_cells, dtype=int), grid, []) == 0
+
+    def test_solver_reports_a_policy_split_by_a_wall(self, caplog):
+        import src.optimize.optimization_utils as ou
+
+        handler_id = ou.logger.add(caplog.handler, format="{message}", level="WARNING")
+        try:
+            mask = milp_solve_cutoffs(self._grid(), 2.0, [], 7.0)
+        finally:
+            ou.logger.remove(handler_id)
+
+        grid = self._grid()
+        assert mask[grid.cell_index[(2, 2)]] == 1 and mask[grid.cell_index[(1, 1)]] == 0
+        assert "not coordinatewise monotone" in caplog.text

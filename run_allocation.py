@@ -25,6 +25,7 @@ Usage:
     uv run python run_allocation.py --target 1.0 --method greedy
     uv run python run_allocation.py --target 1.0 --production-floor 50000
     uv run python run_allocation.py --target 1.0 --lock seg_a:3 --lock seg_b:1
+    uv run python run_allocation.py --target 0.95 --risk-indicator hri_h6   # segments optimised on HRI
 """
 
 import argparse
@@ -38,8 +39,13 @@ from loguru import logger
 # Ensure src is in path
 sys.path.append(".")
 
-from src.global_optimizer import GlobalAllocator, SegmentConstraints
-from src.portfolio_owner import (
+from src.optimize.global_optimizer import (
+    AllocationIndicatorError,
+    GlobalAllocator,
+    SegmentConstraints,
+    resolve_allocation_indicator,
+)
+from src.optimize.portfolio_owner import (
     allocation_constraint_narrative,
     policy_cutoff_table_from_allocation,
     what_if_dataframe_row,
@@ -87,29 +93,6 @@ def _parse_target_list(target: float | None, what_if: str | None) -> list[float]
     return targets
 
 
-def _warn_if_hri_optimized(segment_dir: Path) -> None:
-    """Global allocation is b2-based; warn loudly when a segment was optimized on HRI.
-
-    Its frontier ordering/target basis differs, so allocating it by b2 contradicts the
-    segment's own policy basis.
-    """
-    try:
-        import tomllib
-
-        cfg_path = segment_dir / "config_segment.toml"
-        if cfg_path.exists():
-            cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-            prep = cfg.get("preprocessing", cfg)
-            if prep.get("risk_indicator") == "hri_h6":
-                logger.warning(
-                    f"Segment '{segment_dir.name}' was optimized with risk_indicator='hri_h6' but "
-                    "run_allocation operates on the b2 basis ONLY — its allocation result will not "
-                    "reflect the segment's HRI policy basis. Interpret with care (or exclude it)."
-                )
-    except Exception:
-        pass
-
-
 def _discover_segment_frontiers(output_base: Path, scenario: str) -> list[tuple[str, Path]]:
     """Resolve which efficient-frontier CSVs to load, as an ordered ``(name, path)`` list.
 
@@ -126,7 +109,6 @@ def _discover_segment_frontiers(output_base: Path, scenario: str) -> list[tuple[
         fp = segment_dir / "data" / f"efficient_frontier_{scenario}.csv"
         if fp.exists():
             found.append((segment_dir.name, fp))
-            _warn_if_hri_optimized(segment_dir)
     if found:
         return found
     single = output_base / "data" / f"efficient_frontier_{scenario}.csv"
@@ -189,13 +171,22 @@ def main():
         help="Lock a segment to a specific sol_fac (repeatable, e.g. --lock seg_a:3)",
     )
 
+    parser.add_argument(
+        "--risk-indicator",
+        choices=["auto", "b2_ever_h6", "hri_h6"],
+        default="auto",
+        help=(
+            "Indicator the target and the segment risk bounds are read on. auto (default) = the one the "
+            "segments were optimised on, refused when they differ. Naming one forces it, with a warning for "
+            "the segments optimised on another (their frontiers are not ordered on it)."
+        ),
+    )
+
     args = parser.parse_args()
 
     targets = _parse_target_list(args.target, args.what_if)
     if not targets:
         parser.error("Provide at least one risk target via --target and/or --what-if")
-
-    allocator = GlobalAllocator()
 
     output_base = Path(args.data_dir)
     if not output_base.exists():
@@ -206,7 +197,21 @@ def main():
 
     # Multi-segment (batch) layout preferred; single-segment as a fallback — never both, so a
     # directory with both layouts isn't double-counted.
-    for name, frontier_path in _discover_segment_frontiers(output_base, args.scenario):
+    frontiers = _discover_segment_frontiers(output_base, args.scenario)
+    try:
+        # <segment>/data/efficient_frontier_*.csv → the run's config sits two levels up.
+        risk_indicator = resolve_allocation_indicator([fp.parent.parent for _, fp in frontiers], args.risk_indicator)
+    except AllocationIndicatorError as e:
+        logger.error(f"{e} Nothing was allocated.")
+        return
+    allocator = GlobalAllocator(risk_indicator=risk_indicator)
+    if risk_indicator != "b2_ever_h6":
+        logger.warning(
+            f"Allocating on {risk_indicator}: the target(s) and any min_risk/max_risk in the segments config are "
+            f"read in {risk_indicator} units, not b2."
+        )
+
+    for name, frontier_path in frontiers:
         logger.info(f"Loading frontier for {name} from {frontier_path}")
         try:
             df = pd.read_csv(frontier_path)
@@ -297,6 +302,7 @@ def main():
                     result.segment_details,
                     scenario=args.scenario,
                     target_risk_pct=t,
+                    risk_indicator=result.risk_indicator,
                 )
             )
             narrative_blocks.append(f"### Target {t:.4f}%\n\n")

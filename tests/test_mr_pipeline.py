@@ -8,8 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config import BinConfig, OutputPaths, PreprocessingSettings
-from src.mr_pipeline import (
+from src.analysis.mr_pipeline import (
     _assign_tiered_risk,
     _compute_account_maturity,
     _compute_hybrid_mr_risk,
@@ -21,7 +20,8 @@ from src.mr_pipeline import (
     calculate_metrics_from_cuts,
     process_mr_period,
 )
-from src.utils import calculate_b2_ever_h6
+from src.core.config import BinConfig, OutputPaths, PreprocessingSettings
+from src.core.utils import calculate_b2_ever_h6
 
 # =============================================================================
 # Fixtures
@@ -1239,7 +1239,7 @@ class TestCalculateMetricsNd:
 
     def test_3var_mask_grid_classification(self):
         """Verify mask+grid classification produces valid metrics for 3-var."""
-        from src.optimization_utils import CellGrid, classify_by_mask, evaluate_solution
+        from src.optimize.optimization_utils import CellGrid, classify_by_mask, evaluate_solution
 
         # Build 3D data
         rng = np.random.RandomState(42)
@@ -1296,7 +1296,7 @@ class TestCalculateMetricsNd:
 
     def test_3var_calculate_metrics_from_cuts_with_mask(self):
         """calculate_metrics_from_cuts works with mask+grid for 3-var."""
-        from src.optimization_utils import CellGrid
+        from src.optimize.optimization_utils import CellGrid
 
         rng = np.random.RandomState(42)
         rows = []
@@ -1372,11 +1372,13 @@ class TestProcessMRPeriodRegression:
             captured["imputed_b2"] = float(mr_row["b2_ever_h6_tmp"].iloc[0])
             return data_booked.copy()
 
-        monkeypatch.setattr("src.mr_pipeline.calculate_B2", fake_calculate_B2)
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", fake_run_optimization_pipeline)
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.calculate_B2", fake_calculate_B2)
+        monkeypatch.setattr("src.analysis.mr_pipeline.run_optimization_pipeline", fake_run_optimization_pipeline)
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport()
+        )
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
 
         settings = PreprocessingSettings(
             keep_vars=["mis_date", "status_name", "segment_cut_off", "score_rf", "risk_score_rf"],
@@ -1520,11 +1522,13 @@ class TestProcessMRPeriodRegression:
             captured["grid_is_none"] = grid is None
             return pd.DataFrame([{"Metric": "Optimum selected", "Risk (%)": 0.0, "Production (€)": 0.0}])
 
-        monkeypatch.setattr("src.mr_pipeline.calculate_metrics_from_cuts", fake_calculate_metrics_from_cuts)
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
-        monkeypatch.setattr("src.mr_pipeline.go.Figure.write_html", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.analysis.mr_pipeline.calculate_metrics_from_cuts", fake_calculate_metrics_from_cuts)
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport()
+        )
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.go.Figure.write_html", lambda *args, **kwargs: None)
 
         merge_keys = ["sc_octroi_new_clus", "new_efx_clus"]
 
@@ -1548,10 +1552,10 @@ class TestProcessMRPeriodRegression:
         )
 
         monkeypatch.setattr(
-            "src.mr_pipeline._compute_hybrid_mr_risk", lambda *args, **kwargs: (merge_df, comparison_df)
+            "src.analysis.mr_pipeline._compute_hybrid_mr_risk", lambda *args, **kwargs: (merge_df, comparison_df)
         )
         monkeypatch.setattr(
-            "src.mr_pipeline._assign_tiered_risk",
+            "src.analysis.mr_pipeline._assign_tiered_risk",
             lambda data_demand_mr, *args, **kwargs: data_demand_mr.assign(_mr_tier=3),
         )
 
@@ -1571,7 +1575,9 @@ class TestProcessMRPeriodRegression:
             }
         )
 
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", lambda *args, **kwargs: mr_surface.copy())
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.run_optimization_pipeline", lambda *args, **kwargs: mr_surface.copy()
+        )
 
         # Force MILP re-solve after recalibration to return a known mask.
         new_mask = np.array([1, 0, 1, 0], dtype=int)
@@ -1582,7 +1588,7 @@ class TestProcessMRPeriodRegression:
             assert grid.n_cells == 4
             return new_mask
 
-        from src import optimization_utils as optimization_utils_module
+        from src.optimize import optimization_utils as optimization_utils_module
 
         monkeypatch.setattr(optimization_utils_module, "milp_solve_cutoffs", fake_milp_solve_cutoffs)
 
@@ -1688,13 +1694,13 @@ class TestProcessMRPeriodRegression:
                     f.write("{}")
 
         monkeypatch.setattr(
-            "src.mr_pipeline.calculate_metrics_from_cuts",
+            "src.analysis.mr_pipeline.calculate_metrics_from_cuts",
             lambda *a, **k: pd.DataFrame([{"Metric": "Optimum selected", "Risk (%)": 0.0, "Production (€)": 0.0}]),
         )
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *a, **k: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *a, **k: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *a, **k: DummyAlertReport())
-        monkeypatch.setattr("src.mr_pipeline.go.Figure.write_html", lambda *a, **k: None)
+        monkeypatch.setattr("src.analysis.mr_pipeline.compare_main_vs_mr", lambda *a, **k: DummyStabilityReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *a, **k: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *a, **k: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.go.Figure.write_html", lambda *a, **k: None)
 
         merge_keys = ["sc_octroi_new_clus", "new_efx_clus"]
         merge_df = pd.DataFrame({merge_keys[0]: [1, 2], merge_keys[1]: [1, 1], "b2_ever_h6_tmp": [0.01, 0.02]})
@@ -1709,9 +1715,12 @@ class TestProcessMRPeriodRegression:
                 "fitted_curvature": [1.0, 1.0],
             }
         )
-        monkeypatch.setattr("src.mr_pipeline._compute_hybrid_mr_risk", lambda *a, **k: (merge_df, comparison_df))
         monkeypatch.setattr(
-            "src.mr_pipeline._assign_tiered_risk", lambda data_demand_mr, *a, **k: data_demand_mr.assign(_mr_tier=3)
+            "src.analysis.mr_pipeline._compute_hybrid_mr_risk", lambda *a, **k: (merge_df, comparison_df)
+        )
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline._assign_tiered_risk",
+            lambda data_demand_mr, *a, **k: data_demand_mr.assign(_mr_tier=3),
         )
         mr_surface = pd.DataFrame(
             {
@@ -1726,10 +1735,10 @@ class TestProcessMRPeriodRegression:
                 "todu_amt_pile_h6_rep": [100.0, 50.0, 200.0, 20.0],
             }
         )
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", lambda *a, **k: mr_surface.copy())
+        monkeypatch.setattr("src.analysis.mr_pipeline.run_optimization_pipeline", lambda *a, **k: mr_surface.copy())
 
         new_mask = np.array([1, 0, 1, 0], dtype=int)
-        from src import optimization_utils as ou
+        from src.optimize import optimization_utils as ou
 
         monkeypatch.setattr(ou, "milp_solve_cutoffs", lambda grid, target_risk, inv_vars, multiplier, **k: new_mask)
 
@@ -1740,7 +1749,7 @@ class TestProcessMRPeriodRegression:
             captured["audit_mask"] = mask
             return pd.DataFrame()  # no "classification" → downstream reconcile no-ops
 
-        monkeypatch.setattr("src.audit.generate_audit_table", fake_generate_audit_table)
+        monkeypatch.setattr("src.analysis.audit.generate_audit_table", fake_generate_audit_table)
 
         settings = PreprocessingSettings(
             keep_vars=["mis_date", "status_name", "segment_cut_off", "score_rf", "risk_score_rf"],
@@ -1846,13 +1855,13 @@ class TestProcessMRPeriodRegression:
                     f.write("{}")
 
         monkeypatch.setattr(
-            "src.mr_pipeline.calculate_metrics_from_cuts",
+            "src.analysis.mr_pipeline.calculate_metrics_from_cuts",
             lambda *a, **k: pd.DataFrame([{"Metric": "Optimum selected", "Risk (%)": 0.0, "Production (€)": 0.0}]),
         )
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *a, **k: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *a, **k: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *a, **k: DummyAlertReport())
-        monkeypatch.setattr("src.mr_pipeline.go.Figure.write_html", lambda *a, **k: None)
+        monkeypatch.setattr("src.analysis.mr_pipeline.compare_main_vs_mr", lambda *a, **k: DummyStabilityReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *a, **k: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *a, **k: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.go.Figure.write_html", lambda *a, **k: None)
 
         merge_keys = ["sc_octroi_new_clus", "new_efx_clus"]
         merge_df = pd.DataFrame({merge_keys[0]: [1, 2], merge_keys[1]: [1, 1], "b2_ever_h6_tmp": [0.01, 0.02]})
@@ -1867,9 +1876,12 @@ class TestProcessMRPeriodRegression:
                 "fitted_curvature": [1.0, 1.0],
             }
         )
-        monkeypatch.setattr("src.mr_pipeline._compute_hybrid_mr_risk", lambda *a, **k: (merge_df, comparison_df))
         monkeypatch.setattr(
-            "src.mr_pipeline._assign_tiered_risk", lambda data_demand_mr, *a, **k: data_demand_mr.assign(_mr_tier=3)
+            "src.analysis.mr_pipeline._compute_hybrid_mr_risk", lambda *a, **k: (merge_df, comparison_df)
+        )
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline._assign_tiered_risk",
+            lambda data_demand_mr, *a, **k: data_demand_mr.assign(_mr_tier=3),
         )
         mr_surface = pd.DataFrame(
             {
@@ -1884,10 +1896,10 @@ class TestProcessMRPeriodRegression:
                 "todu_amt_pile_h6_rep": [100.0, 50.0, 200.0, 20.0],
             }
         )
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", lambda *a, **k: mr_surface.copy())
+        monkeypatch.setattr("src.analysis.mr_pipeline.run_optimization_pipeline", lambda *a, **k: mr_surface.copy())
 
         new_mask = np.array([1, 0, 1, 0], dtype=int)  # accept octroi-1/efx-1 and octroi-2/efx-1
-        from src import optimization_utils as ou
+        from src.optimize import optimization_utils as ou
 
         monkeypatch.setattr(ou, "milp_solve_cutoffs", lambda grid, target_risk, inv_vars, multiplier, **k: new_mask)
 
@@ -2013,11 +2025,13 @@ class TestProcessMRPeriodRegression:
             captured["imputed_b2"] = float(mr_row["b2_ever_h6_tmp"].iloc[0])
             return data_booked.copy()
 
-        monkeypatch.setattr("src.mr_pipeline.calculate_B2", fake_calculate_B2)
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", fake_run_optimization_pipeline)
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.calculate_B2", fake_calculate_B2)
+        monkeypatch.setattr("src.analysis.mr_pipeline.run_optimization_pipeline", fake_run_optimization_pipeline)
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport()
+        )
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
 
         settings = PreprocessingSettings(
             keep_vars=["mis_date", "status_name", "segment_cut_off", "score_rf", "risk_score_rf"],
@@ -2141,10 +2155,12 @@ class TestProcessMRPeriodRegression:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write("{}")
 
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
-        monkeypatch.setattr("src.mr_pipeline.go.Figure.write_html", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport()
+        )
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.go.Figure.write_html", lambda *args, **kwargs: None)
 
         merge_keys = ["sc_octroi_new_clus", "new_efx_clus"]
         merge_df = pd.DataFrame(
@@ -2167,10 +2183,10 @@ class TestProcessMRPeriodRegression:
             }
         )
         monkeypatch.setattr(
-            "src.mr_pipeline._compute_hybrid_mr_risk", lambda *args, **kwargs: (merge_df, comparison_df)
+            "src.analysis.mr_pipeline._compute_hybrid_mr_risk", lambda *args, **kwargs: (merge_df, comparison_df)
         )
         monkeypatch.setattr(
-            "src.mr_pipeline._assign_tiered_risk",
+            "src.analysis.mr_pipeline._assign_tiered_risk",
             lambda data_demand_mr, *args, **kwargs: data_demand_mr.assign(_mr_tier=3),
         )
 
@@ -2189,7 +2205,9 @@ class TestProcessMRPeriodRegression:
                 "oa_amt_h0_rep": [400.0, 400.0],
             }
         )
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", lambda *args, **kwargs: mr_surface.copy())
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.run_optimization_pipeline", lambda *args, **kwargs: mr_surface.copy()
+        )
 
         settings = PreprocessingSettings(
             keep_vars=["mis_date", "status_name", "segment_cut_off", "score_rf", "risk_score_rf"],
@@ -2282,10 +2300,12 @@ class TestProcessMRPeriodRegression:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write("{}")
 
-        monkeypatch.setattr("src.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport())
-        monkeypatch.setattr("src.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
-        monkeypatch.setattr("src.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
-        monkeypatch.setattr("src.mr_pipeline.go.Figure.write_html", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            "src.analysis.mr_pipeline.compare_main_vs_mr", lambda *args, **kwargs: DummyStabilityReport()
+        )
+        monkeypatch.setattr("src.analysis.mr_pipeline.styles.apply_plotly_style", lambda *args, **kwargs: None)
+        monkeypatch.setattr("src.analysis.alerts.generate_drift_alerts", lambda *args, **kwargs: DummyAlertReport())
+        monkeypatch.setattr("src.analysis.mr_pipeline.go.Figure.write_html", lambda *args, **kwargs: None)
 
         merge_keys = ["sc_octroi_new_clus", "new_efx_clus"]
         merge_df = pd.DataFrame({merge_keys[0]: [1], merge_keys[1]: [1], "b2_ever_h6_tmp": [np.nan]})
@@ -2301,11 +2321,11 @@ class TestProcessMRPeriodRegression:
             }
         )
         monkeypatch.setattr(
-            "src.mr_pipeline._compute_hybrid_mr_risk", lambda *args, **kwargs: (merge_df, comparison_df)
+            "src.analysis.mr_pipeline._compute_hybrid_mr_risk", lambda *args, **kwargs: (merge_df, comparison_df)
         )
         # Force model fallback inference failure so NaN remains.
         monkeypatch.setattr(
-            "src.mr_pipeline.calculate_B2", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
+            "src.analysis.mr_pipeline.calculate_B2", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
         )
 
         def fake_run_optimization_pipeline(*, data_demand, **kwargs):
@@ -2327,7 +2347,7 @@ class TestProcessMRPeriodRegression:
                 }
             )
 
-        monkeypatch.setattr("src.mr_pipeline.run_optimization_pipeline", fake_run_optimization_pipeline)
+        monkeypatch.setattr("src.analysis.mr_pipeline.run_optimization_pipeline", fake_run_optimization_pipeline)
 
         settings = PreprocessingSettings(
             keep_vars=["mis_date", "status_name", "segment_cut_off", "score_rf", "risk_score_rf"],
@@ -2904,7 +2924,7 @@ class TestRestoreTier1Actuals:
         )
 
     def test_tier1_actuals_restored_ratio_of_sums(self):
-        from src.mr_pipeline import _restore_tier1_actuals
+        from src.analysis.mr_pipeline import _restore_tier1_actuals
 
         df = self._frame()
         n = _restore_tier1_actuals(df)
@@ -2922,7 +2942,7 @@ class TestRestoreTier1Actuals:
         assert df.loc[2, "todu_amt_pile_h6"] == 90.0 and df.loc[2, "todu_30ever_h6"] == 1.0
 
     def test_noop_without_tier_column_or_actuals(self):
-        from src.mr_pipeline import _restore_tier1_actuals
+        from src.analysis.mr_pipeline import _restore_tier1_actuals
 
         df = pd.DataFrame({"todu_30ever_h6": [1.0], "todu_amt_pile_h6": [10.0]})
         assert _restore_tier1_actuals(df) == 0
@@ -2954,7 +2974,7 @@ def _mr_gate_settings(**overrides):
 @pytest.fixture
 def _mr_gate_inputs():
     """A 2x2 MR grid + accept-all main mask + an optimal-solution row."""
-    from src.optimization_utils import CellGrid
+    from src.optimize.optimization_utils import CellGrid
 
     df = pd.DataFrame(
         {
@@ -2982,7 +3002,7 @@ class TestMRReoptimizeGate:
         )
         called = []
         monkeypatch.setattr(
-            "src.optimization_utils.milp_solve_cutoffs",
+            "src.optimize.optimization_utils.milp_solve_cutoffs",
             lambda *a, **k: called.append(1) or np.zeros(len(grid.cell_data), dtype=int),
         )
         out_mask, out_grid, _ = _reoptimize_mr_mask_after_recalibration(df, settings, opt, mask, grid, True)
@@ -2994,7 +3014,7 @@ class TestMRReoptimizeGate:
         df, grid, mask, opt = _mr_gate_inputs
         settings = _mr_gate_settings(mr_reoptimize_cutoffs=False)  # no fixed cutoffs
         called = []
-        monkeypatch.setattr("src.optimization_utils.milp_solve_cutoffs", lambda *a, **k: called.append(1))
+        monkeypatch.setattr("src.optimize.optimization_utils.milp_solve_cutoffs", lambda *a, **k: called.append(1))
         out_mask, out_grid, _ = _reoptimize_mr_mask_after_recalibration(df, settings, opt, mask, grid, True)
         assert called == []
         assert out_mask is mask
@@ -3006,7 +3026,7 @@ class TestMRReoptimizeGate:
         new_mask = np.zeros(len(grid.cell_data), dtype=int)
         called = []
         monkeypatch.setattr(
-            "src.optimization_utils.milp_solve_cutoffs",
+            "src.optimize.optimization_utils.milp_solve_cutoffs",
             lambda *a, **k: (called.append(1), new_mask)[1],
         )
         out_mask, out_grid, _ = _reoptimize_mr_mask_after_recalibration(df, settings, opt, mask, grid, True)
@@ -3019,7 +3039,7 @@ class TestMRCutoffDriftOverlay:
     """The main-vs-MR accepted-cell drift overlay."""
 
     def test_overlay_categorizes_cells_and_writes_html(self, tmp_path):
-        from src.optimization_utils import CellGrid
+        from src.optimize.optimization_utils import CellGrid
 
         df = pd.DataFrame(
             {
@@ -3131,3 +3151,319 @@ class TestMrStabilityDemandBasis:
         # Identical demand distributions → PSI ~ 0 (STABLE). Booked-only would be UNSTABLE (PSI>=0.25).
         assert float(row.iloc[0]["psi"]) < 0.1
         assert row.iloc[0]["status"] == "stable"
+
+
+class TestMrRecalibrationFactor:
+    """Audit 2026-11-27 A18: the repesca recalibration factor is ``MR rate / main rate`` per bin.
+    With zero main-period defaults the ratio is undefined; ``mr / max(main, 1e-9)`` clipped to
+    [0.1, 10] turned "0 in both periods" (no change in evidence at all — typical of a
+    ``main_imputed`` bin, whose MR rate is the main rate copied over) into a factor of 0.1, cutting
+    that bin's swap-in risk by 90%."""
+
+    KEYS = ["a", "b"]
+    MULTIPLIER = 7
+
+    def _recalibrate(self, main_defaults: float, mr_rate: float, h3: tuple[float, float] | None = None):
+        """One bin with 1,400 of main exposure; returns the recalibrated summary row."""
+        from types import SimpleNamespace
+
+        from src.analysis.mr_pipeline import _recalibrate_mr_repesca
+
+        data_booked = pd.DataFrame(
+            {"a": [1, 1], "b": [1, 1], "todu_30ever_h6": [main_defaults, 0.0], "todu_amt_pile_h6": [700.0, 700.0]}
+        )
+        comparison = pd.DataFrame({"a": [1], "b": [1], "b2_ever_h6_tmp": [mr_rate]})
+        summary = pd.DataFrame(
+            {
+                "a": [1],
+                "b": [1],
+                "todu_30ever_h6_boo": [2.0],
+                "todu_30ever_h6_rep": [5.0],
+                "todu_amt_pile_h6_rep": [500.0],
+                "todu_30ever_h6": [7.0],
+            }
+        )
+        if h3 is not None:
+            comparison["b2_mr_h3"], comparison["b2_main_h3"] = h3
+            summary["todu_30ever_h3_boo"], summary["todu_30ever_h3_rep"] = 1.0, 4.0
+        out, applied = _recalibrate_mr_repesca(
+            summary, data_booked, self.KEYS, comparison, SimpleNamespace(multiplier=self.MULTIPLIER)
+        )
+        assert applied
+        return out.iloc[0]
+
+    def test_zero_defaults_in_both_periods_leaves_repesca_unchanged(self):
+        row = self._recalibrate(main_defaults=0.0, mr_rate=0.0)
+        assert row["todu_30ever_h6_rep"] == 5.0
+        assert row["todu_30ever_h6"] == 7.0  # boo + rep recomputed
+
+    def test_undefined_mr_rate_leaves_repesca_unchanged(self):
+        assert self._recalibrate(main_defaults=10.0, mr_rate=np.nan)["todu_30ever_h6_rep"] == 5.0
+        assert self._recalibrate(main_defaults=0.0, mr_rate=np.nan)["todu_30ever_h6_rep"] == 5.0
+
+    def test_ratio_applies_where_main_risk_is_positive(self):
+        main_rate = self.MULTIPLIER * 10.0 / 1400.0  # 0.05
+        assert self._recalibrate(10.0, main_rate)["todu_30ever_h6_rep"] == pytest.approx(5.0)
+        assert self._recalibrate(10.0, 2 * main_rate)["todu_30ever_h6_rep"] == pytest.approx(10.0)
+        assert self._recalibrate(10.0, main_rate / 2)["todu_30ever_h6_rep"] == pytest.approx(2.5)
+
+    def test_ratio_stays_clipped(self):
+        main_rate = self.MULTIPLIER * 10.0 / 1400.0
+        assert self._recalibrate(10.0, 100 * main_rate)["todu_30ever_h6_rep"] == pytest.approx(50.0)  # x10 cap
+        assert self._recalibrate(10.0, 0.0)["todu_30ever_h6_rep"] == pytest.approx(0.5)  # x0.1 floor
+
+    def test_zero_main_with_positive_mr_and_no_pooled_evidence_keeps_the_cap(self):
+        """The only bin of the segment: there is no main risk anywhere to pool a ratio from, so the
+        factor stays at the upper cap."""
+        assert self._recalibrate(main_defaults=0.0, mr_rate=0.03)["todu_30ever_h6_rep"] == pytest.approx(50.0)
+
+    def test_h3_factor_follows_the_same_rule(self):
+        assert self._recalibrate(10.0, 0.05, h3=(0.0, 0.0))["todu_30ever_h3_rep"] == 4.0
+        assert self._recalibrate(10.0, 0.05, h3=(0.04, 0.02))["todu_30ever_h3_rep"] == pytest.approx(8.0)
+        assert self._recalibrate(10.0, 0.05, h3=(0.02, 0.0))["todu_30ever_h3_rep"] == pytest.approx(40.0)
+
+    @pytest.mark.parametrize("dtype", ["float64", "Float64"])
+    def test_factor_on_mixed_bins(self, dtype):
+        """Every branch in one Series, also with a nullable dtype (where ``NA > 0`` is NA)."""
+        from src.analysis.mr_pipeline import _mr_recalibration_factor
+
+        main = pd.Series([0.05, 0.05, 0.05, 0.0, 0.0, 0.0, None, None], dtype=dtype)
+        mr = pd.Series([0.10, 0.0, None, 0.0, None, 0.03, 0.02, None], dtype=dtype)
+
+        factor = _mr_recalibration_factor(mr, main)
+
+        assert factor.tolist() == [2.0, 0.1, 1.0, 1.0, 1.0, 10.0, 1.0, 1.0]
+        assert _mr_recalibration_factor(mr, main, risk_appeared_factor=2.6).tolist() == [
+            2.0,
+            0.1,
+            1.0,
+            1.0,
+            1.0,
+            2.6,
+            1.0,
+            1.0,
+        ]
+
+    def test_bin_missing_from_the_comparison_keeps_factor_one(self):
+        """A booked bin with no row in the MR comparison has no MR rate: left merge -> NaN -> 1."""
+        from types import SimpleNamespace
+
+        from src.analysis.mr_pipeline import _recalibrate_mr_repesca
+
+        data_booked = pd.DataFrame(
+            {"a": [1, 2], "b": [1, 1], "todu_30ever_h6": [10.0, 10.0], "todu_amt_pile_h6": [1400.0, 1400.0]}
+        )
+        comparison = pd.DataFrame({"a": [1], "b": [1], "b2_ever_h6_tmp": [0.10]})  # bin (2, 1) absent
+        summary = pd.DataFrame(
+            {
+                "a": [1, 2],
+                "b": [1, 1],
+                "todu_30ever_h6_boo": [2.0, 2.0],
+                "todu_30ever_h6_rep": [5.0, 5.0],
+                "todu_amt_pile_h6_rep": [500.0, 500.0],
+            }
+        )
+        out, _ = _recalibrate_mr_repesca(
+            summary, data_booked, self.KEYS, comparison, SimpleNamespace(multiplier=self.MULTIPLIER)
+        )
+        assert out["todu_30ever_h6_rep"].tolist() == pytest.approx([10.0, 5.0])
+
+
+class TestMrPooledRecalibrationRatio:
+    """A bin with zero main-period defaults and positive MR risk has no ratio of its own. A fixed
+    x10 multiplies the model's prediction by ten on the strength of a sampling zero; instead the
+    bin takes the segment's pooled MR/main ratio — the exposure-weighted MR rate over the
+    exposure-weighted main rate across the bins that carry MR evidence — never below 1, because
+    the bin's own evidence is that risk went up."""
+
+    KEYS = ["a", "b"]
+    MULTIPLIER = 7
+
+    def _run(self, bins: list[dict], with_source: bool = True) -> pd.DataFrame:
+        """bins: a, main_defaults, exposure, mr_rate, source[, mr_h3, main_h3]."""
+        from types import SimpleNamespace
+
+        from src.analysis.mr_pipeline import _recalibrate_mr_repesca
+
+        frame = pd.DataFrame(bins)
+        data_booked = pd.DataFrame(
+            {"a": frame["a"], "b": 1, "todu_30ever_h6": frame["main_defaults"], "todu_amt_pile_h6": frame["exposure"]}
+        )
+        comparison = pd.DataFrame({"a": frame["a"], "b": 1, "b2_ever_h6_tmp": frame["mr_rate"]})
+        if with_source:
+            comparison["risk_source"] = frame["source"]
+        summary = pd.DataFrame(
+            {
+                "a": frame["a"],
+                "b": 1,
+                "todu_30ever_h6_boo": 2.0,
+                "todu_30ever_h6_rep": 5.0,
+                "todu_amt_pile_h6_rep": 500.0,
+            }
+        )
+        if "mr_h3" in frame.columns:
+            comparison["b2_mr_h3"], comparison["b2_main_h3"] = frame["mr_h3"], frame["main_h3"]
+            summary["todu_30ever_h3_boo"], summary["todu_30ever_h3_rep"] = 1.0, 4.0
+        out, _ = _recalibrate_mr_repesca(
+            summary, data_booked, self.KEYS, comparison, SimpleNamespace(multiplier=self.MULTIPLIER)
+        )
+        return out.set_index("a")
+
+    # main rate of a bin with 10 defaults on 1,400 of exposure: 7 * 10 / 1400 = 0.05
+    OBSERVED_UP = {"a": 1, "main_defaults": 10.0, "exposure": 1400.0, "mr_rate": 0.10, "source": "mr_observed"}
+    RISK_APPEARED = {"a": 2, "main_defaults": 0.0, "exposure": 1400.0, "mr_rate": 0.03, "source": "mr_observed"}
+    IMPUTED = {"a": 3, "main_defaults": 10.0, "exposure": 1400.0, "mr_rate": 0.05, "source": "main_imputed"}
+
+    def test_risk_appeared_bin_takes_the_pooled_ratio_of_the_evidence_bins(self):
+        out = self._run([self.OBSERVED_UP, self.RISK_APPEARED, self.IMPUTED])
+
+        # evidence bins 1 and 2, equal exposure: (0.10 + 0.03) / (0.05 + 0) = 2.6
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(5.0 * 2.6)
+        assert out.loc[1, "todu_30ever_h6_rep"] == pytest.approx(10.0)  # own ratio, unchanged
+        assert out.loc[3, "todu_30ever_h6_rep"] == pytest.approx(5.0)  # imputed: MR = main
+
+    def test_pooled_ratio_is_exposure_weighted(self):
+        heavy = {**self.OBSERVED_UP, "main_defaults": 30.0, "exposure": 4200.0}  # same 0.05 rate, 3x weight
+
+        out = self._run([heavy, self.RISK_APPEARED])
+
+        # (4200 * 0.10 + 1400 * 0.03) / (4200 * 0.05 + 1400 * 0) = 2.2
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(5.0 * 2.2)
+
+    def test_imputed_bins_do_not_dilute_the_pooled_ratio(self):
+        """A main_imputed bin has MR = main by construction: it says nothing about the shift."""
+        with_imputed = self._run([self.OBSERVED_UP, self.RISK_APPEARED, self.IMPUTED])
+        without = self._run([self.OBSERVED_UP, self.RISK_APPEARED])
+
+        assert with_imputed.loc[2, "todu_30ever_h6_rep"] == pytest.approx(without.loc[2, "todu_30ever_h6_rep"])
+
+    def test_without_risk_source_every_bin_with_a_rate_is_pooled(self):
+        out = self._run([self.OBSERVED_UP, self.RISK_APPEARED, self.IMPUTED], with_source=False)
+
+        # (0.10 + 0.03 + 0.05) / (0.05 + 0 + 0.05) = 1.8
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(5.0 * 1.8)
+
+    def test_pooled_ratio_below_one_does_not_reduce_a_bin_where_risk_appeared(self):
+        improved = {**self.OBSERVED_UP, "mr_rate": 0.02}
+        appeared = {**self.RISK_APPEARED, "mr_rate": 0.001}
+
+        out = self._run([improved, appeared])
+
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(5.0)  # pooled 0.42 floored at 1
+        assert out.loc[1, "todu_30ever_h6_rep"] == pytest.approx(2.0)  # own ratio 0.4 still applies
+
+    def test_pooled_ratio_is_capped(self):
+        exploded = {**self.OBSERVED_UP, "mr_rate": 5.0}
+
+        out = self._run([exploded, self.RISK_APPEARED])
+
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(50.0)
+
+    def test_h3_uses_its_own_pooled_ratio(self):
+        first = {**self.OBSERVED_UP, "mr_h3": 0.06, "main_h3": 0.02}
+        appeared = {**self.RISK_APPEARED, "mr_h3": 0.01, "main_h3": 0.0}
+
+        out = self._run([first, appeared])
+
+        # H3: (0.06 + 0.01) / (0.02 + 0) = 3.5, weighted by the same (equal) exposure
+        assert out.loc[2, "todu_30ever_h3_rep"] == pytest.approx(4.0 * 3.5)
+        assert out.loc[1, "todu_30ever_h3_rep"] == pytest.approx(4.0 * 3.0)
+
+    def test_only_bins_with_mr_evidence_enter_the_pool(self):
+        """model_fallback and main_imputed bins are out, whatever rate they carry."""
+        fallback = {"a": 4, "main_defaults": 10.0, "exposure": 1400.0, "mr_rate": 0.40, "source": "model_fallback"}
+
+        out = self._run([self.OBSERVED_UP, self.RISK_APPEARED, self.IMPUTED, fallback])
+
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(5.0 * 2.6)
+
+    def test_no_evidence_bin_with_main_risk_falls_back_to_the_cap(self):
+        """Sources are known but the only evidence bin is the zero-main one: nothing to pool."""
+        out = self._run([self.RISK_APPEARED, self.IMPUTED])
+
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(50.0)
+
+    def test_h3_pool_is_gated_like_h6_and_independent_of_it(self):
+        observed = {**self.OBSERVED_UP, "mr_h3": 0.06, "main_h3": 0.02}
+        appeared = {**self.RISK_APPEARED, "mr_h3": 0.01, "main_h3": 0.0}
+        thin_imputed = {**self.IMPUTED, "mr_h3": 0.90, "main_h3": 0.02}  # a thin H3 rate, not evidence
+
+        out = self._run([observed, appeared, thin_imputed])
+
+        assert out.loc[2, "todu_30ever_h3_rep"] == pytest.approx(4.0 * 3.5)  # (0.06 + 0.01) / 0.02
+        assert out.loc[2, "todu_30ever_h6_rep"] == pytest.approx(5.0 * 2.6)  # H6 pool untouched by H3
+
+
+class TestMRReoptimizationKeepsTheMainRunsPins:
+    """Audit 2026-11-27 A22: the main solve pins cells (nested-segment floor / ceiling, minimum
+    accepted bin). The MR re-optimisation called the MILP without them, so the MR policy could
+    accept a cell the main run is not allowed to accept — the #36 gap, on the MR path."""
+
+    def _reoptimize(self, monkeypatch, inputs, main_fixed_cells, mr_frame=None):
+        df, grid, mask, opt = inputs
+        captured = {}
+
+        def fake_milp(mr_grid, *args, **kwargs):
+            captured["grid"], captured["fixed_cells"] = mr_grid, kwargs.get("fixed_cells")
+            return np.zeros(len(mr_grid.cell_data), dtype=int)
+
+        monkeypatch.setattr("src.optimize.optimization_utils.milp_solve_cutoffs", fake_milp)
+        _reoptimize_mr_mask_after_recalibration(
+            df if mr_frame is None else mr_frame,
+            _mr_gate_settings(),
+            opt,
+            mask,
+            grid,
+            True,
+            main_fixed_cells=main_fixed_cells,
+        )
+        return grid, captured
+
+    def test_pins_reach_the_mr_solve_by_coordinate(self, monkeypatch, _mr_gate_inputs):
+        df = _mr_gate_inputs[0]
+        reordered = df.iloc[::-1].reset_index(drop=True)  # the MR grid orders its cells differently
+        main_grid = _mr_gate_inputs[1]
+        pins = {main_grid.cell_index[(1, 1)]: 1, main_grid.cell_index[(2, 2)]: 0}
+
+        _, captured = self._reoptimize(monkeypatch, _mr_gate_inputs, pins, mr_frame=reordered)
+
+        mr_grid = captured["grid"]
+        assert captured["fixed_cells"] == {mr_grid.cell_index[(1, 1)]: 1, mr_grid.cell_index[(2, 2)]: 0}
+
+    def test_must_accept_pin_without_mr_risk_evidence_is_dropped_not_fatal(self, monkeypatch, _mr_gate_inputs):
+        """The MILP refuses a must-accept cell with no usable risk (returns None → no MR
+        re-optimisation at all). The other pins must still apply."""
+        df = _mr_gate_inputs[0].copy()
+        df.loc[(df["sc_octroi_new_clus"] == 1) & (df["new_efx_clus"] == 1), "todu_amt_pile_h6"] = 0.0
+        main_grid = _mr_gate_inputs[1]
+        pins = {main_grid.cell_index[(1, 1)]: 1, main_grid.cell_index[(2, 2)]: 0}
+
+        _, captured = self._reoptimize(monkeypatch, _mr_gate_inputs, pins, mr_frame=df)
+
+        mr_grid = captured["grid"]
+        assert captured["fixed_cells"] == {mr_grid.cell_index[(2, 2)]: 0}
+
+    def test_no_pins_passes_none(self, monkeypatch, _mr_gate_inputs):
+        _, captured = self._reoptimize(monkeypatch, _mr_gate_inputs, None)
+        assert not captured["fixed_cells"]
+
+    def test_infeasible_floor_is_reported_and_solved_without_the_must_accepts(self, monkeypatch, _mr_gate_inputs):
+        """The main policy's floor alone can exceed the target on the MR surface. Keeping the main
+        mask for that reason would hide it."""
+        df, grid, mask, opt = _mr_gate_inputs
+        pins = {grid.cell_index[(1, 1)]: 1, grid.cell_index[(2, 2)]: 0}
+        calls = []
+        solved = np.zeros(len(grid.cell_data), dtype=int)
+
+        def fake_milp(mr_grid, *args, **kwargs):
+            calls.append(kwargs.get("fixed_cells"))
+            return None if len(calls) == 1 else solved
+
+        monkeypatch.setattr("src.optimize.optimization_utils.milp_solve_cutoffs", fake_milp)
+        out_mask, _, _ = _reoptimize_mr_mask_after_recalibration(
+            df, _mr_gate_settings(), opt, mask, grid, True, main_fixed_cells=pins
+        )
+
+        assert len(calls) == 2
+        assert set(calls[0].values()) == {0, 1} and set(calls[1].values()) == {0}  # forced rejects kept
+        assert out_mask is solved

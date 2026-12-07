@@ -14,7 +14,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-OUTPUT_PATH = Path(__file__).resolve().parent.parent / "methodology.docx"
+OUTPUT_PATH = Path(__file__).resolve().parent.parent / "docs" / "methodology.docx"
 
 PRIMARY = RGBColor(0x14, 0x3D, 0x6B)
 ACCENT = RGBColor(0x4A, 0x6F, 0xA5)
@@ -102,17 +102,6 @@ def _add_formula(doc: Document, text: str) -> None:
     run.bold = True
     run.font.color.rgb = ACCENT
     p.paragraph_format.space_before = Pt(4)
-    p.paragraph_format.space_after = Pt(8)
-
-
-def _add_code_block(doc: Document, text: str) -> None:
-    p = doc.add_paragraph()
-    for line in text.splitlines():
-        run = p.add_run(line + "\n")
-        run.font.name = "Consolas"
-        run.font.size = Pt(10)
-        run.font.color.rgb = MUTED
-    p.paragraph_format.left_indent = Cm(0.6)
     p.paragraph_format.space_after = Pt(8)
 
 
@@ -346,7 +335,7 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
             [
                 "5",
                 "Optimization",
-                "MILP over monotonic cutoff combinations at ~50 risk targets; Pareto filter; optional GA fallback for N>2 if infeasible",
+                "MILP over monotonic cutoff combinations at ~50 risk targets; Pareto filter; infeasible -> explicit error",
                 "Globally optimal policies under explicit constraints — not greedy heuristics.",
             ],
             [
@@ -1133,35 +1122,16 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
         "those constraints; (b) the dashboard's Pin Mode lets analysts cycle cells through "
         "unpinned -> accept -> reject and re-run the MILP interactively to see the impact.",
     )
-    _add_heading(doc, "9.7 Solver and fallbacks", 2)
+    _add_heading(doc, "9.7 Solver and infeasibility", 2)
     _add_paragraph(
         doc,
         "The MILP is solved by scipy.optimize.milp (HiGHS backend) with a configurable time limit "
-        "(milp_time_limit, default 30 seconds). If the solver returns infeasible — typically because "
-        "of an aggressive risk target combined with tight swap-in caps — the platform falls back:",
-    )
-    _add_table(
-        doc,
-        ["Case", "Fallback", "Why"],
-        [
-            [
-                "N > 2 dimensions, infeasible",
-                "Genetic algorithm via pymoo (NSGA-II)",
-                "Handles large combinatorial spaces; produces a near-optimal Pareto frontier rather than a single point.",
-            ],
-            [
-                "N = 2 dimensions, infeasible",
-                "Legacy enumeration over all monotonic combinations",
-                "The 2D space is small enough to brute-force; produces the exact frontier.",
-            ],
-            ["MILP returns optimal", "Use directly", "Standard path"],
-        ],
-    )
-    _add_paragraph(
-        doc,
-        "Every fallback is logged so reviewers can see when and why the exact solver did not "
-        "return a solution. Fallback frequency is itself a methodology indicator: a segment that "
-        "frequently falls back is signalling that its constraint set is over-binding.",
+        "(milp_time_limit, default 30 seconds). There is no fallback optimizer: if no risk target "
+        "is feasible — typically an aggressive target combined with tight swap-in caps, cell pins "
+        "or cutoff-ordering constraints — the segment stops with an explicit error naming the "
+        "active constraints. A heuristic fallback would either drop constraints or return a "
+        "non-optimal frontier, so failing loudly is the safer governance behaviour; the analyst "
+        "loosens a constraint and re-runs.",
     )
 
     # ====================================================================
@@ -1349,6 +1319,16 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
         "bins where b2_main_h3 is NaN automatically fall back to linear; mr_extrapolation_risk_"
         "multiplier (default 3.0) caps extrapolated risk relative to main; mr_extrapolation_hard_"
         "cap (default 15%) caps absolute extrapolated risk.",
+    )
+    _add_paragraph(
+        doc,
+        "Account-level reconstruction. The MR surface is rebuilt per booked account by maturity: seasoned "
+        "accounts keep their observed H6; accounts with 3 to 5 months of seasoning (tier 2) receive the bin's "
+        "H3 -> H6 forecast. That forecast is evaluated once per bin on the cohort's aggregate H3, "
+        "t = max(curve(H3_bin), H3_bin), and allocated to the accounts in proportion to their own H3, "
+        "normalised by the production-weighted mean H3 so the reconstructed bin rate equals t (the accounts' "
+        "H6 exposure is pro-rated by production). Applying the nonlinear curve to each account's sparse H3 and "
+        "averaging would not reproduce the curve at the bin level; this was corrected on 2026-10-31.",
     )
     _add_heading(doc, "11.3 Risk production summary on MR", 2)
     _add_paragraph(

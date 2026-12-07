@@ -8,7 +8,7 @@ import os
 import pandas as pd
 from loguru import logger
 
-from src.config import OutputPaths, PreprocessingSettings
+from src.core.config import OutputPaths, PreprocessingSettings
 
 
 def run_sensitivity_phase(
@@ -39,13 +39,31 @@ def run_sensitivity_phase(
     logger.info(f"[{segment}] Running sensitivity analysis...")
 
     try:
-        from src.optimization_utils import CellGrid, decode_mask, milp_solve_cutoffs
-        from src.sensitivity import compute_cell_marginal_impact, run_sensitivity_analysis, sensitivity_cell_detail
+        from src.analysis.sensitivity import (
+            compute_cell_marginal_impact,
+            run_sensitivity_analysis,
+            sensitivity_cell_detail,
+        )
+        from src.optimize.optimization_utils import (
+            CellGrid,
+            decode_mask,
+            drop_vacuous_must_accept,
+            milp_solve_cutoffs,
+        )
 
         grid = CellGrid.from_summary(data_summary_desagregado, settings.variables)
         indicator = settings.selected_indicator
         target_multiplier = indicator.multiplier(settings)
         risk_kwargs = {"risk_indicator": indicator, "target_multiplier": target_multiplier}
+        # Same cleaning as the main optimisation: a floor inherited from another segment can
+        # pin cells this cohort does not have, and every solve below would be infeasible.
+        fixed_cells, unsupported = drop_vacuous_must_accept(grid, fixed_cells, indicator.num_col, indicator.den_col)
+        if unsupported:
+            logger.warning(
+                f"[{segment}] Sensitivity: must-accept cells {unsupported} have production but no usable "
+                "risk evidence; skipping the sensitivity analysis."
+            )
+            return
 
         # #38/#55: use the base scenario's ACTUALLY-SELECTED mask as the baseline
         # (persisted acceptance_mask in optimal_solution_base.csv), not a fresh

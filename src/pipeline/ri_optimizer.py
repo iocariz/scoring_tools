@@ -8,7 +8,7 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 
-from src.config import OutputPaths, PreprocessingSettings
+from src.core.config import OutputPaths, PreprocessingSettings
 
 
 def run_ri_optimizer_phase(
@@ -58,10 +58,24 @@ def run_ri_optimizer_phase(
     segment = settings.segment_filter
     logger.info(f"[{segment}] Running reject inference parameter optimization...")
 
+    # The trials share the final run's indicator, target and reject-inference treatment: the HRI
+    # numerator is uplifted whenever the HRI model pair filled it (audit 2026-10-31 F4). As in b2,
+    # they still solve on raw booked cells (no thin-cell shrinkage) and without the segment's
+    # pins / swap-in caps: the search ranks parameters by calibration, the solve only gates feasibility.
+    has_hri_pair = risk_inference.get("hri_inference") is not None and risk_inference.get("hri_den_model") is not None
+    if settings.risk_indicator == "hri_h6" and not has_hri_pair:
+        logger.error(
+            f"[{segment}] RI optimizer skipped: the run optimises HRI but carries no HRI model pair, "
+            "so the rejected demand has no modelled HRI to search on."
+        )
+        return None
+    trial_basis = {"indicator": settings.selected_indicator, "apply_hri_multiplier": has_hri_pair}
+    risk_target = settings.selected_target
+
     try:
-        from src.inference_optimized import compute_pre_reject_inference_data
-        from src.reject_inference import compute_acceptance_rates
-        from src.reject_inference_optimizer import (
+        from src.model.inference_optimized import compute_pre_reject_inference_data
+        from src.optimize.reject_inference import compute_acceptance_rates
+        from src.optimize.reject_inference_optimizer import (
             OptimizerInputs,
             run_reject_inference_optimization,
             run_reject_inference_optimization_optuna,
@@ -168,13 +182,14 @@ def run_ri_optimizer_phase(
             apply_h3_multiplier=settings.reject_apply_h3_multiplier,
             no_demand_anchor_percentile=settings.reject_no_demand_anchor_percentile,
             confidence_scale=settings.reject_confidence_scale,
+            **trial_basis,
         )
 
         # Step 5: Run optimization (grid or Optuna)
         if settings.ri_optimizer_method == "optuna":
             results_df, best_params = run_reject_inference_optimization_optuna(
                 optimizer_inputs,
-                risk_target=settings.optimum_risk,
+                risk_target=risk_target,
                 uplift_range=tuple(settings.ri_uplift_range),
                 max_mult_range=tuple(settings.ri_max_mult_range),
                 n_trials=settings.ri_optuna_n_trials,
@@ -183,7 +198,7 @@ def run_ri_optimizer_phase(
         else:
             results_df, best_params = run_reject_inference_optimization(
                 optimizer_inputs,
-                risk_target=settings.optimum_risk,
+                risk_target=risk_target,
                 uplift_range=tuple(settings.ri_uplift_range),
                 uplift_steps=settings.ri_uplift_steps,
                 max_mult_range=tuple(settings.ri_max_mult_range),
@@ -246,11 +261,10 @@ def run_ri_optimizer_phase(
                     apply_h3_multiplier=settings.reject_apply_h3_multiplier,
                     no_demand_anchor_percentile=settings.reject_no_demand_anchor_percentile,
                     confidence_scale=settings.reject_confidence_scale,
+                    **trial_basis,
                 )
 
-                validation = validate_ri_with_mr(
-                    optimizer_inputs, val_optimizer_inputs, best_params, settings.optimum_risk
-                )
+                validation = validate_ri_with_mr(optimizer_inputs, val_optimizer_inputs, best_params, risk_target)
                 best_params.update({f"val_{k}": v for k, v in validation.items()})
                 logger.info(
                     f"[{segment}] RI temporal validation: "

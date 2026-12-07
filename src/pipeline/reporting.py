@@ -1,16 +1,16 @@
 """
 Pipeline orchestration layer for HTML report generation.
 
-Thin wrappers called from ``main.py`` (single segment) and ``run_batch.py``
-(multi-segment).  All heavy lifting is in :mod:`src.reporting`.
+Thin wrappers called from ``src.pipeline.segment_runner`` (single segment) and ``src.pipeline.batch``
+(multi-segment).  All heavy lifting is in :mod:`src.report.reporting`.
 """
 
 from pathlib import Path
 
 from loguru import logger
 
-from src.config import OutputPaths, PreprocessingSettings
-from src.reporting import (
+from src.core.config import OutputPaths, PreprocessingSettings
+from src.report.reporting import (
     build_consolidated_report,
     build_segment_report,
     render_report,
@@ -93,6 +93,17 @@ def generate_batch_reports(
     # artifacts into the consolidated HTML, indistinguishable from fresh numbers
     # (the Excel consolidation path already filters to successful segments).
     successful_segments = {name: cfg for name, cfg in segments.items() if segment_results.get(name, False)}
+    # ...and not at all when NOTHING succeeded. The supersegment/portfolio sections are
+    # built from whatever artifacts are on disk, so with an empty segment dict the report
+    # still renders — full of the PREVIOUS run's numbers, stamped as this run — and
+    # overwrites the last good consolidated_report.html. Leave that file untouched instead.
+    if not successful_segments:
+        logger.warning(
+            "No segment succeeded this run — skipping the consolidated HTML report. "
+            f"The existing {output_base_path / 'consolidated_report.html'} is left in place "
+            "(regenerating it here would republish the previous run's numbers as if they were fresh)."
+        )
+        return reports
     try:
         context = build_consolidated_report(output_base, successful_segments, supersegments)
         if context.sections:

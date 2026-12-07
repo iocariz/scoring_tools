@@ -30,8 +30,8 @@ from pathlib import Path
 import tomli_w
 from loguru import logger
 
-from src.config import OutputPaths, PreprocessingSettings
-from src.reproducibility import (
+from src.core.config import OutputPaths, PreprocessingSettings
+from src.governance.reproducibility import (
     REFERENCE_DIR,
     compare_headline,
     extract_headline,
@@ -61,7 +61,7 @@ def _resolve_segment_filter(segment: str, segments_config_path: str) -> str:
     value — with a warning — when the segment isn't found, so a directly-passed filter still works.
     """
     try:
-        from run_batch import load_segments_config
+        from src.pipeline.batch_config import load_segments_config
 
         segs = load_segments_config(segments_config_path)
     except Exception as e:  # noqa: BLE001 — missing/unreadable config → fall back, don't crash the gate
@@ -108,6 +108,16 @@ def main(argv: list[str] | None = None) -> int:
     segment = args.segment
     ref_path = Path(args.reference) if args.reference else REFERENCE_DIR / f"{segment}_headline.json"
     run_dir = Path(args.output) / segment
+    # run_dir is deleted just below, so it must be a directory strictly INSIDE the output dir:
+    # `-s ..` resolved to the output dir's parent and removed the whole output tree. A filter
+    # passed literally (`-s direct/pl/new`) stays allowed — it nests under the output dir.
+    out_root = Path(args.output).resolve()
+    if out_root not in run_dir.resolve().parents:
+        logger.error(
+            f"Invalid --segment {segment!r}: its run directory {run_dir} is not inside the output directory "
+            f"{out_root}. Refusing to clean it."
+        )
+        return 1
     # Clean the run dir first (#47): otherwise a re-run that fails partway leaves the PRIOR run's
     # artifacts in place, and extract_headline below would read those → a spurious PASS (or freeze
     # stale numbers via --update-reference). Rebuilt by _build_standalone_config.
@@ -116,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Re-run the segment end-to-end (base scenario only) into run_dir.
-    from main import main as run_main_pipeline
+    from src.pipeline.segment_runner import run_pipeline as run_main_pipeline
 
     # Resolve the segment's REAL filter from segments.toml (the -s value is a name, not the filter).
     segment_filter = _resolve_segment_filter(segment, args.segments_config)
@@ -134,9 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         # accepted benign outlier warnings (M2 is fail-closed by default).
         allow_dq_warnings=True,
     )
-    # Fail closed (#47): the pipeline returns None on failure. Refuse to read whatever is in run_dir
-    # (partial/absent) — that is how the gate used to pass spuriously or freeze stale references.
-    if result_pipeline is None:
+    # Fail closed (#47): the pipeline returns the False sentinel on failure (and a full run never
+    # legitimately returns None). Refuse to read whatever is in run_dir (partial/absent) — that is
+    # how the gate used to pass spuriously or freeze stale references.
+    if result_pipeline is None or result_pipeline is False:
         logger.error(
             f"[{segment}] pipeline returned no result — reproduction FAILED (refusing to read stale/"
             "partial artifacts). Fix the run before checking or re-pinning the reference."

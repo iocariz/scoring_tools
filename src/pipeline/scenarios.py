@@ -12,29 +12,31 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from src.audit import (
+from src.analysis.audit import (
     generate_audit_table,
+    recenter_production_ci,
     reconcile_risk_production_summary_with_audit,
     save_audit_tables,
     set_baseline_system_rejection_rate,
     validate_audit_against_summary,
 )
-from src.config import OutputPaths, PreprocessingSettings
-from src.constants import Columns, RejectReason, StatusName
-from src.mr_pipeline import process_mr_period
-from src.optimization_utils import (
-    CellGrid,
-    CutoffSpec,
-)
-from src.plots import RiskProductionVisualizer
-from src.preprocess_improved import filter_by_date
-from src.utils import (
-    calculate_annual_coef,
-    calculate_bootstrap_intervals,
+from src.analysis.bootstrap import calculate_bootstrap_intervals
+from src.analysis.mr_pipeline import process_mr_period
+from src.core.config import OutputPaths, PreprocessingSettings
+from src.core.constants import Columns, RejectReason, StatusName
+from src.core.risk_indicators import HRI_H6, hri_available
+from src.core.utils import calculate_annual_coef, effective_months
+from src.data.preprocess_improved import filter_by_date
+from src.optimize.cutoff_summary import (
     consolidate_cutoff_summaries,
     format_cutoff_summary_table,
     generate_cutoff_summary,
 )
+from src.optimize.optimization_utils import (
+    CellGrid,
+    CutoffSpec,
+)
+from src.report.plots import RiskProductionVisualizer
 
 
 def _select_target(scenario_risk: float) -> float:
@@ -84,6 +86,86 @@ def _mirror_mr_artifacts(output: OutputPaths, src_suffix: str, dst_suffix: str) 
                 logger.warning(f"MR artifact mirror {src} -> {dst} failed (non-blocking): {e}")
 
 
+def _hri_interval(data_booked: pd.DataFrame, shrinkage: object | None, bootstrap_kwargs: dict) -> dict:
+    """Bootstrap interval of the proposed policy's HRI as ``hri_ci_lower/upper/basis``.
+
+    Empty when the data carries no HRI. A failure here is logged and never stops the segment:
+    the interval decorates a figure, it does not decide anything.
+    """
+    if data_booked.empty or not hri_available(data_booked):
+        return {}  # nothing to resample: no interval, rather than the bootstrap's 0-0 placeholder
+    try:
+        ci = calculate_bootstrap_intervals(
+            data_booked=data_booked,
+            multiplier=HRI_H6.multiplier(),
+            shrinkage=shrinkage,
+            indicator=HRI_H6,
+            **bootstrap_kwargs,
+        )
+    except Exception:
+        logger.warning("HRI confidence interval could not be computed — the HRI is shown without one.", exc_info=True)
+        return {}
+    return {
+        "hri_ci_lower": ci["risk_ci_lower"],
+        "hri_ci_upper": ci["risk_ci_upper"],
+        "hri_ci_basis": ci["risk_ci_basis"],
+    }
+
+
+def _selection_bootstrap_basis(settings, b2_shrinkage, hri_shrinkage) -> tuple:
+    """(indicator, multiplier, shrinkage) the selection-aware bootstrap must run on: the run's SELECTED
+    indicator, so its re-selection, its interval and the ``ci_upper`` rule describe the selection that
+    was made. An HRI-optimised run re-selects on the HRI pair with the HRI shrinkage and no multiplier."""
+    indicator = settings.selected_indicator
+    is_b2 = settings.risk_indicator == "b2_ever_h6"
+    return indicator, float(indicator.multiplier(settings)), b2_shrinkage if is_b2 else hri_shrinkage
+
+
+def _resolve_selection(
+    selection_risk_basis: str, sel_boot, current_risk: float, segment: str
+) -> tuple[int | None, str, bool | None]:
+    """Resolve the scenario's selection rule -> ``(target_sol_fac, basis_applied, ci_upper_feasible)``.
+
+    ``"point"`` (default): the visualizer picks the max-production frontier point with point risk <= target
+    (``target_sol_fac=None``). ``"ci_upper"`` (audit #28 Phase C, Expert): the candidate's bootstrap risk
+    CI upper bound must be <= target; when no candidate qualifies (or the bootstrap is unavailable) it
+    falls back LOUDLY to the point rule. The applied basis and CI feasibility are returned so the summary
+    row records that the requested margin was not met (audit 2026-10-31 F6).
+    """
+    if selection_risk_basis != "ci_upper":
+        return None, "point", None
+    if sel_boot is None:
+        logger.warning(
+            f"[{segment}] selection_risk_basis='ci_upper' requested but the selection-aware "
+            "bootstrap is unavailable (no frontier masks/grid) — falling back to the point rule."
+        )
+        return None, "point", False
+    from src.analysis.selection_uncertainty import select_with_ci_margin
+
+    j = select_with_ci_margin(sel_boot, current_risk)
+    if j is None:
+        logger.warning(
+            f"[{segment}] ci_upper selection: NO candidate has risk CI-upper <= "
+            f"{current_risk:.2f}% — falling back to the point rule (loud: the noise margin "
+            "is unattainable at this target)."
+        )
+        return None, "point", False
+    logger.info(
+        f"[{segment}] ci_upper selection: candidate sol_fac={j} chosen "
+        f"(risk {sel_boot.candidate_risk_orig[j]:.4f}%, "
+        f"ci_upper {sel_boot.candidate_risk_ci_upper[j]:.4f}% <= {current_risk:.2f}%)"
+    )
+    return j, "ci_upper", True
+
+
+def _optimum_production(summary_table: pd.DataFrame) -> float | None:
+    """``Production (€)`` of the "Optimum selected" row, or None when the table has none."""
+    if "Metric" not in summary_table.columns or "Production (€)" not in summary_table.columns:
+        return None
+    rows = summary_table.loc[summary_table["Metric"] == "Optimum selected", "Production (€)"]
+    return float(rows.iloc[0]) if len(rows) and pd.notna(rows.iloc[0]) else None
+
+
 def run_scenario_analysis(
     scenario_risk: float,
     scenario_name: str,
@@ -106,6 +188,7 @@ def run_scenario_analysis(
     total_demand: float = 0.0,
     per_bin_stress: pd.DataFrame | None = None,
     per_bin_tasa_fin: pd.DataFrame | None = None,
+    fixed_cells: dict[int, int] | None = None,
 ) -> pd.DataFrame:
     """Run scenario analysis for a single risk threshold: visualization, MR processing, audit.
 
@@ -140,10 +223,8 @@ def run_scenario_analysis(
     # Calculate main annual coef for production scaling
     date_ini_main = settings.get_date("date_ini_book_obs")
     date_fin_main = settings.get_date("date_fin_book_obs")
-    n_months_main_calc = (
-        (date_fin_main.year - date_ini_main.year) * 12 + (date_fin_main.month - date_ini_main.month) + 1
-    )
-    annual_coef_main = 12 / n_months_main_calc if n_months_main_calc > 0 else 1.0
+    n_months_main_calc = effective_months(date_ini_main, date_fin_main, settings.seasonal_index_in_use())
+    annual_coef_main = calculate_annual_coef(date_ini_main, date_fin_main, settings.seasonal_index_in_use())
 
     # Score-rejected loans of the main period: lets the bootstraps resample the
     # reject-inferred component so the risk CI matches the blended headline
@@ -166,17 +247,18 @@ def run_scenario_analysis(
     # winner's curse the fixed-mask CI cannot see. Diagnostic — and, when
     # selection_risk_basis="ci_upper" (Phase C), the source of the
     # per-candidate CI the noise-margin selection rule consumes.
+    from src.model.booked_shrinkage import build_cell_shrinkage, build_hri_cell_shrinkage
+    from src.pipeline.cutoff_optimization import _booked_shrinkage_strength
+
+    shrinkage = build_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True))
+
+    hri_shrinkage = build_hri_cell_shrinkage(grid, risk_inference, _booked_shrinkage_strength(settings, quiet=True))
+    # Re-selection runs on the indicator the optimiser targeted (b2 or HRI), in its units.
+    sel_indicator, sel_multiplier, sel_shrinkage = _selection_bootstrap_basis(settings, shrinkage, hri_shrinkage)
+
     sel_boot = None
-    if settings.risk_indicator != "b2_ever_h6":
-        # The selection-aware bootstrap simulates re-selection on the b2 basis — with a
-        # different target indicator its diagnostics (and the ci_upper rule below) would
-        # describe the WRONG selection. Skip loudly rather than compute a wrong number.
-        logger.warning(
-            f"[{segment}] selection-aware bootstrap skipped: it operates on the b2 basis and "
-            f"risk_indicator={settings.risk_indicator} — selection CIs are unavailable in this mode."
-        )
-    elif grid is not None and pareto_masks:
-        from src.selection_uncertainty import selection_aware_bootstrap
+    if grid is not None and pareto_masks:
+        from src.analysis.selection_uncertainty import selection_aware_bootstrap
 
         sel_boot = selection_aware_bootstrap(
             data_booked=data_booked,
@@ -184,47 +266,25 @@ def run_scenario_analysis(
             pareto_masks=pareto_masks,
             variables=settings.variables,
             threshold=current_risk,
-            multiplier=settings.multiplier,
+            multiplier=sel_multiplier,
             annual_coef=annual_coef_main,
             rejected_loans=rejected_loans_main if not rejected_loans_main.empty else None,
             rep_cells=data_summary_desagregado,
             n_bootstraps=settings.n_bootstraps,
+            shrinkage=sel_shrinkage,
+            indicator=sel_indicator,
         )
         if sel_boot is not None:
             logger.info(
-                f"[{segment}] Scenario {scenario_name} selection-aware CI: "
+                f"[{segment}] Scenario {scenario_name} selection-aware CI ({sel_indicator.key}): "
                 f"risk [{sel_boot.risk_ci_sel_lower:.4f}, {sel_boot.risk_ci_sel_upper:.4f}]% | "
                 f"winner's-curse optimism {sel_boot.selection_optimism_pp:+.4f}pp | "
                 f"re-selection in {sel_boot.reselect_pct:.0f}% of replicates"
             )
 
-    # Optional noise-margin selection (audit #28 Phase C — Expert, default off):
-    # require the candidate's risk CI UPPER bound under the target instead of
-    # the point estimate. More conservative by construction.
-    target_sol_fac = None
-    if settings.selection_risk_basis == "ci_upper":
-        if sel_boot is None:
-            logger.warning(
-                f"[{segment}] selection_risk_basis='ci_upper' requested but the selection-aware "
-                "bootstrap is unavailable (no frontier masks/grid) — falling back to the point rule."
-            )
-        else:
-            from src.selection_uncertainty import select_with_ci_margin
-
-            j = select_with_ci_margin(sel_boot, current_risk)
-            if j is None:
-                logger.warning(
-                    f"[{segment}] ci_upper selection: NO candidate has risk CI-upper <= "
-                    f"{current_risk:.2f}% — falling back to the point rule (loud: the noise margin "
-                    "is unattainable at this target)."
-                )
-            else:
-                target_sol_fac = j
-                logger.info(
-                    f"[{segment}] ci_upper selection: candidate sol_fac={j} chosen "
-                    f"(risk {sel_boot.candidate_risk_orig[j]:.4f}%, "
-                    f"ci_upper {sel_boot.candidate_risk_ci_upper[j]:.4f}% <= {current_risk:.2f}%)"
-                )
+    target_sol_fac, selection_basis_applied, ci_upper_feasible = _resolve_selection(
+        settings.selection_risk_basis, sel_boot, current_risk, segment
+    )
 
     visualizer = RiskProductionVisualizer(
         data_summary=data_summary,
@@ -294,21 +354,33 @@ def run_scenario_analysis(
         passes = spec.classify(data_summary_desagregado)
         repesca_production = data_summary_desagregado.loc[passes, "oa_amt_h0_rep"].sum()
 
+    bootstrap_kwargs = {
+        "cut_map": cut_map,
+        "variables": settings.variables,
+        "n_bootstraps": settings.n_bootstraps,
+        "inv_var1": inv_var1,
+        "annual_coef": annual_coef_main,
+        "repesca_production": repesca_production,
+        "mask": selected_mask,
+        "grid": grid,
+        "rejected_loans": rejected_loans_main,
+        "rep_cells": data_summary_desagregado,
+    }
     ci_data = calculate_bootstrap_intervals(
         data_booked=data_booked,
-        cut_map=cut_map,
-        variables=settings.variables,
         multiplier=settings.multiplier,
-        n_bootstraps=settings.n_bootstraps,
-        inv_var1=inv_var1,
-        annual_coef=annual_coef_main,
-        repesca_production=repesca_production,
-        mask=selected_mask,
-        grid=grid,
-        rejected_loans=rejected_loans_main,
-        rep_cells=data_summary_desagregado,
+        shrinkage=shrinkage,
+        **bootstrap_kwargs,
     )
     logger.debug(f"[{segment}] Scenario {scenario_name} CI: {ci_data}")
+    # The same policy's HRI, on the HRI headline's own basis (shrunk and blended with the modelled
+    # HRI of the rejected demand only when this run trained the HRI model pair).
+    hri_ci = _hri_interval(data_booked, hri_shrinkage, bootstrap_kwargs)
+    if hri_ci:
+        logger.info(
+            f"[{segment}] Scenario {scenario_name} HRI CI: [{hri_ci['hri_ci_lower']:.4f}, "
+            f"{hri_ci['hri_ci_upper']:.4f}]% ({hri_ci['hri_ci_basis']})"
+        )
 
     summary_table = visualizer.get_summary_table()
 
@@ -339,7 +411,7 @@ def run_scenario_analysis(
     if settings.date_ini_book_obs_mr is not None and settings.date_fin_book_obs_mr is not None:
         date_ini_mr = settings.get_date("date_ini_book_obs_mr")
         date_fin_mr = settings.get_date("date_fin_book_obs_mr")
-        n_months_mr = (date_fin_mr.year - date_ini_mr.year) * 12 + (date_fin_mr.month - date_ini_mr.month) + 1
+        n_months_mr = effective_months(date_ini_mr, date_fin_mr, settings.seasonal_index_in_use())
     else:
         n_months_mr = None
 
@@ -397,6 +469,7 @@ def run_scenario_analysis(
     # In baseline mode the accept-all mask makes every rejected applicant look like
     # swap-in, producing misleading audit classifications.  Skip reconciliation so
     # the summary table keeps the correct Optimum = Actual / zero-swap values.
+    grid_optimum_production = _optimum_production(summary_table)
     if not settings.baseline_mode:
         summary_table = reconcile_risk_production_summary_with_audit(summary_table, audit_main)
         validate_audit_against_summary(audit_main, summary_table)
@@ -412,6 +485,7 @@ def run_scenario_analysis(
     # risk_booked_ci_* always carries the booked-only realized CI (audit #28).
     summary_table["production_ci_lower"] = np.nan
     summary_table["production_ci_upper"] = np.nan
+    summary_table["production_ci_basis"] = None
     summary_table["risk_ci_lower"] = np.nan
     summary_table["risk_ci_upper"] = np.nan
     summary_table["risk_ci_basis"] = None
@@ -419,28 +493,64 @@ def run_scenario_analysis(
     summary_table["risk_booked_ci_upper"] = np.nan
 
     if ci_data:
+        # The bootstrap is on the grid basis; the production point above was just reconciled to
+        # the audit. Move the interval with it so it brackets the number it decorates — once,
+        # for every consumer of ci_data (this table AND the cutoff summary written below).
+        prod_lower, prod_upper, prod_basis = recenter_production_ci(
+            ci_data.get("production_ci_lower", 0.0),
+            ci_data.get("production_ci_upper", 0.0),
+            grid_optimum_production,
+            _optimum_production(summary_table),
+        )
+        ci_data = {**ci_data, "production_ci_lower": prod_lower, "production_ci_upper": prod_upper}
         mask_opt = summary_table["Metric"] == "Optimum selected"
         if mask_opt.any():
-            summary_table.loc[mask_opt, "production_ci_lower"] = ci_data.get("production_ci_lower", 0.0)
-            summary_table.loc[mask_opt, "production_ci_upper"] = ci_data.get("production_ci_upper", 0.0)
+            summary_table.loc[mask_opt, "production_ci_lower"] = prod_lower
+            summary_table.loc[mask_opt, "production_ci_upper"] = prod_upper
+            summary_table.loc[mask_opt, "production_ci_basis"] = prod_basis
             summary_table.loc[mask_opt, "risk_ci_lower"] = ci_data.get("risk_ci_lower", 0.0)
             summary_table.loc[mask_opt, "risk_ci_upper"] = ci_data.get("risk_ci_upper", 0.0)
             summary_table.loc[mask_opt, "risk_ci_basis"] = ci_data.get("risk_ci_basis", "booked_realized")
             summary_table.loc[mask_opt, "risk_booked_ci_lower"] = ci_data.get("risk_booked_ci_lower", np.nan)
             summary_table.loc[mask_opt, "risk_booked_ci_upper"] = ci_data.get("risk_booked_ci_upper", np.nan)
 
+    # HRI interval: columns exist only when the run carries HRI (b2-only tables keep their layout).
+    if hri_ci:
+        mask_opt = summary_table["Metric"] == "Optimum selected"
+        summary_table["hri_ci_lower"] = np.nan
+        summary_table["hri_ci_upper"] = np.nan
+        summary_table["hri_ci_basis"] = None
+        for column, value in hri_ci.items():
+            summary_table.loc[mask_opt, column] = value
+
     # Selection-aware uncertainty columns (audit #28 Phase B; NaN off the MILP path)
     summary_table["risk_ci_sel_lower"] = np.nan
     summary_table["risk_ci_sel_upper"] = np.nan
     summary_table["selection_optimism_pp"] = np.nan
     summary_table["selection_reselect_pct"] = np.nan
+    # risk_ci_sel_* are in the SELECTED indicator's units (HRI % for an HRI-optimised run) — unlike
+    # risk_ci_*, which always decorates the b2 column. Outside b2 a column says which; a b2 table
+    # keeps its layout.
+    if settings.risk_indicator != "b2_ever_h6":
+        summary_table["selection_ci_indicator"] = None
     if sel_boot is not None:
         mask_opt = summary_table["Metric"] == "Optimum selected"
         if mask_opt.any():
+            if "selection_ci_indicator" in summary_table.columns:
+                summary_table.loc[mask_opt, "selection_ci_indicator"] = sel_indicator.key
             summary_table.loc[mask_opt, "risk_ci_sel_lower"] = sel_boot.risk_ci_sel_lower
             summary_table.loc[mask_opt, "risk_ci_sel_upper"] = sel_boot.risk_ci_sel_upper
             summary_table.loc[mask_opt, "selection_optimism_pp"] = sel_boot.selection_optimism_pp
             summary_table.loc[mask_opt, "selection_reselect_pct"] = sel_boot.reselect_pct
+
+    summary_table["selection_basis_requested"] = None
+    summary_table["selection_basis_applied"] = None
+    summary_table["ci_upper_feasible"] = None
+    mask_opt = summary_table["Metric"] == "Optimum selected"
+    if mask_opt.any():
+        summary_table.loc[mask_opt, "selection_basis_requested"] = settings.selection_risk_basis
+        summary_table.loc[mask_opt, "selection_basis_applied"] = selection_basis_applied
+        summary_table.loc[mask_opt, "ci_upper_feasible"] = ci_upper_feasible
 
     # Add swap-in risk adjustment diagnostics to summary table (Swap-in row only)
     for diag_col, diag_label in [
@@ -495,7 +605,7 @@ def run_scenario_analysis(
     # Generate acceptance grid visualization for N>2
     if is_nd and selected_mask is not None and grid is not None:
         try:
-            from src.plots import plot_acceptance_grid_nd
+            from src.report.plots import plot_acceptance_grid_nd
 
             plot_acceptance_grid_nd(
                 mask=selected_mask,
@@ -547,6 +657,7 @@ def run_scenario_analysis(
         per_bin_stress=per_bin_stress,
         per_bin_tasa_fin=per_bin_tasa_fin,
         audit_mr_df=audit_mr if len(audit_mr) else None,
+        fixed_cells=fixed_cells,
     )
     if scenario_name == "base":
         # Mirror the "_base" MR artifacts to the default ("") names so both are byte-identical
@@ -612,7 +723,9 @@ def compute_mr_annual_coef(settings: PreprocessingSettings) -> float:
         return 1.0
     date_ini_mr = settings.get_date("date_ini_book_obs_mr")
     date_fin_mr = settings.get_date("date_fin_book_obs_mr")
-    annual_coef_mr = calculate_annual_coef(date_ini_book_obs=date_ini_mr, date_fin_book_obs=date_fin_mr)
+    annual_coef_mr = calculate_annual_coef(
+        date_ini_book_obs=date_ini_mr, date_fin_book_obs=date_fin_mr, seasonal_index=settings.seasonal_index_in_use()
+    )
     logger.debug(f"MR annual_coef={annual_coef_mr:.2f} ({date_ini_mr.date()} to {date_fin_mr.date()})")
     return annual_coef_mr
 

@@ -16,7 +16,7 @@ efx_bins = [-inf, 2.0, 7.0, 11.0, 16.0, 22.0, 27.0, 33.0, 38.0, 43.0, 47.0, 51.0
 date_ini_book_obs = "2024-08-01"
 date_fin_book_obs = "2025-07-01"
 date_ini_book_obs_mr = "2025-08-01"
-date_fin_book_obs_mr = "2026-07-01"
+date_fin_book_obs_mr = "2026-10-01"
 
 cutoff_ordering_mode = "bottom_up"
 
@@ -32,6 +32,11 @@ cv_folds = 4
 run_sensitivity = true
 sensitivity_levels = [-30, -20, -10, -5, 5, 10, 20, 30]
 base_scenario_only = true
+
+# Thin-cell shrinkage of booked risk (0 = off). Calibrated on the 2026-12 extract against the MR
+# cohort: k = 25 gives 95% of the achievable gain in out-of-time cell-rate error (37.1 -> 14.2;
+# floor 12.9 at k = 200) for -6.8% proposed production (k = 50: -8.3%, 98%).
+booked_risk_shrinkage_strength = 25.0
 
 pareto_n_points  = 100
 
@@ -76,6 +81,11 @@ reject_include_all_rejections = true
 # Stress factor mode: "global" (default), "per_bin", or "disabled"
 # With parceling active, "disabled" avoids double-counting selection bias.
 stress_mode = "disabled"
+# stress_mode = "per_bin" only: weight n / (n + prior_strength) on a bin's own tail ratio
+# (n = loans in its worst-score slice), the rest on the global factor; the cap bounds the bin's
+# own ratio before blending.
+# stress_per_bin_prior_strength = 50.0
+# stress_per_bin_max_factor = 5.0
 
 # Per-bin transformation rate: compute tasa_fin per grid cell instead of global scalar
 per_bin_tasa_fin = true
