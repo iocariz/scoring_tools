@@ -72,7 +72,7 @@ ruff==0.16.7
 scikit-learn==1.9.1
 scipy==1.18.1
 seaborn==0.13.2
-setuptools==80.10.2
+setuptools==82.0.1
 shap==0.52.0
 six==1.17.0
 slicer==0.0.8
@@ -93,4 +93,4 @@ werkzeug==3.1.8
 widgetsnbextension==4.0.16
 win32-setctime==1.2.0 ; sys_platform == 'win32'
 xgboost==3.4.1
-zipp==3.23.0
+zipp==4.1.0
