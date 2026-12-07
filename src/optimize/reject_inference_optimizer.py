@@ -78,6 +78,10 @@ class OptimizerInputs:
     #: (correct when stress is disabled; the financing-rate exclusion below
     #: still applies).
     repesca_pre_ri_calibration: pd.DataFrame | None = None
+    #: RAW booked cells for the calibration objective when ``booked_summary`` is the thin-cell
+    #: SHRUNK surface the final run solves on. The 1/a^gamma target is built from observed booked
+    #: outcomes; the MILP and its KPIs read ``booked_summary``. ``None`` = one frame for both.
+    booked_summary_calibration: pd.DataFrame | None = None
     #: The indicator the run optimises: the trials' MILP and calibration use its pair, and
     #: ``risk_target`` is in its units. ``multiplier`` stays the b2 one (the b2 shown beside).
     indicator: RiskIndicator = B2_H6
@@ -231,12 +235,13 @@ def evaluate_ri_params(
         )
         return out.drop(columns=_AUX_COLS, errors="ignore")
 
-    def _blend(repesca_frame: pd.DataFrame) -> pd.DataFrame:
+    def _blend(repesca_frame: pd.DataFrame, booked: pd.DataFrame | None = None) -> pd.DataFrame:
+        booked = inputs.booked_summary if booked is None else booked
         rep = repesca_frame.rename(columns={i: i + "_rep" for i in inputs.indicators})
         # Merge with booked summary (preserve integer dtypes on merge-key columns
         # that can be upcast to float by NaN introduction during outer merge).
-        var_dtypes = {v: inputs.booked_summary[v].dtype for v in inputs.variables}
-        out = inputs.booked_summary.merge(rep, on=inputs.variables, how="outer").fillna(0)
+        var_dtypes = {v: booked[v].dtype for v in inputs.variables}
+        out = booked.merge(rep, on=inputs.variables, how="outer").fillna(0)
         for v, dt in var_dtypes.items():
             if out[v].dtype != dt:
                 out[v] = out[v].astype(dt)
@@ -267,7 +272,7 @@ def evaluate_ri_params(
     rep_cal_src = (
         inputs.repesca_pre_ri_calibration if inputs.repesca_pre_ri_calibration is not None else inputs.repesca_pre_ri
     )
-    merged_cal = _blend(_parcel(rep_cal_src))
+    merged_cal = _blend(_parcel(rep_cal_src), inputs.booked_summary_calibration)
 
     # Calibration error (parameter-intrinsic, computed before MILP)
     calibration_gamma = inputs.calibration_gamma if hasattr(inputs, "calibration_gamma") else 1.0

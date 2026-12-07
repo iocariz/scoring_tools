@@ -59,9 +59,9 @@ def run_ri_optimizer_phase(
     logger.info(f"[{segment}] Running reject inference parameter optimization...")
 
     # The trials share the final run's indicator, target and reject-inference treatment: the HRI
-    # numerator is uplifted whenever the HRI model pair filled it (audit 2026-10-31 F4). As in b2,
-    # they still solve on raw booked cells (no thin-cell shrinkage) and without the segment's
-    # pins / swap-in caps: the search ranks parameters by calibration, the solve only gates feasibility.
+    # numerator is uplifted whenever the HRI model pair filled it (audit 2026-10-31 F4). The solve
+    # reads the booked cells as the final run does (shrunk when shrinkage is on); the calibration
+    # target stays on raw booked outcomes. Still not shared: the segment's pins / swap-in caps.
     has_hri_pair = risk_inference.get("hri_inference") is not None and risk_inference.get("hri_den_model") is not None
     if settings.risk_indicator == "hri_h6" and not has_hri_pair:
         logger.error(
@@ -70,6 +70,23 @@ def run_ri_optimizer_phase(
         )
         return None
     trial_basis = {"indicator": settings.selected_indicator, "apply_hri_multiplier": has_hri_pair}
+    # The variables the risk model was trained on (fewer than the grid's when `inference_variables`
+    # is a subset): the final run predicts the rejected demand with them.
+    model_variables = risk_inference.get("model_variables")
+    shrinkage_strength = float(settings.booked_risk_shrinkage_strength)
+
+    def solve_and_calibration_frames(booked_summary: pd.DataFrame, booked_loans: pd.DataFrame) -> dict:
+        """Booked cells for the solve (shrunk as in the final run) and, apart, the raw ones the
+        calibration target is built from."""
+        if shrinkage_strength <= 0:
+            return {"booked_summary": booked_summary}
+        from src.model.booked_shrinkage import shrink_booked_summary
+
+        shrunk = shrink_booked_summary(
+            booked_summary, booked_loans, risk_inference, settings.variables, shrinkage_strength
+        )
+        return {"booked_summary": shrunk, "booked_summary_calibration": booked_summary}
+
     risk_target = settings.selected_target
 
     try:
@@ -129,6 +146,7 @@ def run_ri_optimizer_phase(
             variables=settings.variables,
             annual_coef=annual_coef,
             multiplier=settings.multiplier,
+            model_variables=model_variables,
             per_bin_stress=per_bin_stress,
         )
 
@@ -148,6 +166,7 @@ def run_ri_optimizer_phase(
                 variables=settings.variables,
                 annual_coef=annual_coef,
                 multiplier=settings.multiplier,
+                model_variables=model_variables,
                 per_bin_stress=None,
             )
 
@@ -166,7 +185,7 @@ def run_ri_optimizer_phase(
 
         # Step 4: Build optimizer inputs
         optimizer_inputs = OptimizerInputs(
-            booked_summary=booked_summary,
+            **solve_and_calibration_frames(booked_summary, train_booked),
             repesca_pre_ri=repesca_pre_ri,
             repesca_pre_ri_calibration=repesca_pre_ri_cal,
             acceptance_rates=acceptance_rates,
@@ -218,6 +237,7 @@ def run_ri_optimizer_phase(
                     variables=settings.variables,
                     annual_coef=annual_coef,
                     multiplier=settings.multiplier,
+                    model_variables=model_variables,
                     per_bin_stress=per_bin_stress,
                 )
                 val_repesca_pre_ri_cal = val_repesca_pre_ri
@@ -232,6 +252,7 @@ def run_ri_optimizer_phase(
                         variables=settings.variables,
                         annual_coef=annual_coef,
                         multiplier=settings.multiplier,
+                        model_variables=model_variables,
                         per_bin_stress=None,
                     )
                 val_acceptance_rates = compute_acceptance_rates(
@@ -245,7 +266,7 @@ def run_ri_optimizer_phase(
                     date_col=settings.reject_acceptance_date_col,
                 )
                 val_optimizer_inputs = OptimizerInputs(
-                    booked_summary=val_booked_summary,
+                    **solve_and_calibration_frames(val_booked_summary, val_booked),
                     repesca_pre_ri=val_repesca_pre_ri,
                     repesca_pre_ri_calibration=val_repesca_pre_ri_cal,
                     acceptance_rates=val_acceptance_rates,
