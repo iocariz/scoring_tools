@@ -310,3 +310,73 @@ class TestConsolidation:
 
         assert (with_hri["hri_ci_lower"], with_hri["hri_ci_upper"]) == (0.8, 1.2)
         assert "hri_ci_lower" not in without
+
+
+class TestMrPeriod:
+    """The later (MR) cohort had no HRI interval: the frozen policy's HRI there was a bare point."""
+
+    @staticmethod
+    def _demand(loans: pd.DataFrame) -> pd.DataFrame:
+        booked = loans.assign(status_name="booked", reject_reason=None)
+        rejected = pd.DataFrame(
+            {"v0": [2] * 40, "v1": [2] * 40, "oa_amt_h0": [1000.0] * 40, "status_name": "rejected",
+             "reject_reason": "09-score"}
+        )  # fmt: skip
+        return pd.concat([booked, rejected], ignore_index=True)
+
+    def test_interval_brackets_the_realised_hri_of_the_frozen_policy(self):
+        from src.analysis.mr_pipeline import mr_hri_interval
+
+        loans = _loans(seed=7)
+        grid, mask = _grid_and_mask(loans)
+        ci = mr_hri_interval(self._demand(loans), pd.DataFrame(), mask, grid, VARIABLES, n_bootstraps=200)
+
+        assert ci["hri_ci_basis"] == "booked_realized"  # no modelled HRI on the rejected demand
+        assert 0 < ci["hri_ci_lower"] < _accepted_hri(loans) < ci["hri_ci_upper"]
+
+    def test_modelled_hri_of_the_rejected_demand_enters_when_the_cells_carry_it(self):
+        from src.analysis.mr_pipeline import mr_hri_interval
+
+        loans = _loans(seed=7)
+        grid, _ = _grid_and_mask(loans)
+        accept_all = np.ones(grid.n_cells, dtype=int)
+        rep_cells = pd.DataFrame(
+            {"v0": [2], "v1": [2], "oa_amt_h0_rep": [40000.0], "h_num_h6_rep": [20000.0], "h_den_h6_rep": [40000.0]}
+        )
+        ci = mr_hri_interval(self._demand(loans), rep_cells, accept_all, grid, VARIABLES, n_bootstraps=100)
+        assert ci["hri_ci_basis"] == "blended_booked_plus_ri"
+
+    def test_no_interval_without_hri_or_without_a_policy(self):
+        from src.analysis.mr_pipeline import mr_hri_interval
+
+        loans = _loans()
+        grid, mask = _grid_and_mask(loans)
+        demand = self._demand(loans)
+        assert (
+            mr_hri_interval(demand.drop(columns=["h_num_h6", "h_den_h6"]), pd.DataFrame(), mask, grid, VARIABLES) == {}
+        )
+        assert mr_hri_interval(demand, pd.DataFrame(), None, None, VARIABLES) == {}
+        immature = demand.assign(h_num_h6=np.nan, h_den_h6=np.nan)  # nobody has matured: nothing to resample
+        assert mr_hri_interval(immature, pd.DataFrame(), mask, grid, VARIABLES) == {}
+        assert mr_hri_interval(demand[demand["status_name"] != "booked"], pd.DataFrame(), mask, grid, VARIABLES) == {}
+
+    def test_a_failure_does_not_stop_the_period(self, monkeypatch):
+        from src.analysis import bootstrap, mr_pipeline
+
+        def boom(**_):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(bootstrap, "calculate_bootstrap_intervals", boom)
+        loans = _loans()
+        grid, mask = _grid_and_mask(loans)
+        assert mr_pipeline.mr_hri_interval(self._demand(loans), pd.DataFrame(), mask, grid, VARIABLES) == {}
+
+    def test_interval_lands_on_the_optimum_row_only(self):
+        from src.analysis.mr_pipeline import _with_hri_interval
+
+        table = pd.DataFrame({"Metric": ["Actual", "Optimum selected"], "HRI (%)": [1.5, 1.0]})
+        out = _with_hri_interval(table, {"hri_ci_lower": 0.8, "hri_ci_upper": 1.2, "hri_ci_basis": "booked_realized"})
+        assert out.loc[1, ["hri_ci_lower", "hri_ci_upper", "hri_ci_basis"]].tolist() == [0.8, 1.2, "booked_realized"]
+        assert pd.isna(out.loc[0, "hri_ci_lower"]) and out.loc[0, "hri_ci_basis"] is None
+        assert "hri_ci_lower" not in table.columns  # the input table is not modified
+        assert list(_with_hri_interval(table, {}).columns) == ["Metric", "HRI (%)"]  # b2-only layout untouched
