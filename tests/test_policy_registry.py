@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.policy_registry import (
+from src.governance.policy_registry import (
     PolicyComparison,
     PolicyEntry,
     _risk_verdict,
@@ -97,12 +97,47 @@ def test_build_policy_entry(tmp_path):
     entry = build_policy_entry(seg_dir, _settings("seg_a"), "_base", created="2026-06-06T00:00:00Z")
     assert entry.segment == "seg_a"
     assert entry.scenario == "base"
-    assert entry.policy_id.startswith("seg_a-") and len(entry.policy_id.split("-")[-1]) == 8
+    # audit F4: the id suffix is a 12-char GRID fingerprint (axes + sources + edges + cells)
+    assert entry.policy_id.startswith("seg_a-") and len(entry.policy_id.split("-")[-1]) == 12
     assert entry.accepted_set() == {(1.0, 10.0), (2.0, 10.0)}
     assert entry.headline == {"risk_pct": 1.5, "production_eur": 1000.0, "n_accepted_cells": 2}
     assert entry.provenance["data_sha256"] == "SHA123"
     assert entry.provenance["git_commit"] == "COMMIT9"
     assert entry.bin_edges == {"a": [0.0, 1.0, 2.0]}
+
+
+def test_build_policy_entry_refuses_unfrozen_bins(tmp_path):
+    """Learned (max_bins) bins have no persisted edges — registration must fail closed,
+    otherwise the compare-time edge guard silently never fires against {} (audit finding #5)."""
+    seg_dir = _build_run_tree(tmp_path, "seg_a")
+    settings = _settings("seg_a")
+    settings.bins = {"a": SimpleNamespace(bin_edges=None)}  # max_bins-style: edges not frozen
+    with pytest.raises(ValueError, match="no explicit bin_edges"):
+        build_policy_entry(seg_dir, settings, "_base")
+
+
+def test_build_policy_entry_refuses_empty_bins(tmp_path):
+    seg_dir = _build_run_tree(tmp_path, "seg_a")
+    settings = _settings("seg_a")
+    settings.bins = {}
+    with pytest.raises(ValueError, match="no explicit bin_edges"):
+        build_policy_entry(seg_dir, settings, "_base")
+
+
+def test_unfrozen_bin_vars():
+    from src.governance.policy_registry import unfrozen_bin_vars
+
+    ok = SimpleNamespace(bins={"a": SimpleNamespace(bin_edges=[0.0, 1.0, 2.0])})
+    assert unfrozen_bin_vars(ok) == []
+    mixed = SimpleNamespace(
+        bins={
+            "a": SimpleNamespace(bin_edges=[0.0, 1.0]),
+            "b": SimpleNamespace(bin_edges=None),
+            "c": SimpleNamespace(bin_edges=[1.0]),  # degenerate: < 2 edges
+        }
+    )
+    assert unfrozen_bin_vars(mixed) == ["b", "c"]
+    assert unfrozen_bin_vars(SimpleNamespace(bins=None)) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -114,6 +149,20 @@ def test_load_registry_missing_returns_skeleton(tmp_path):
     reg = load_registry("seg_a", tmp_path)
     assert reg == {"segment": "seg_a", "champion_policy_id": None, "policies": []}
     assert get_champion("seg_a", tmp_path) is None
+
+
+def test_load_registry_corrupt_raises_and_preserves_file(tmp_path):
+    """A corrupt EXISTING registry must fail closed: treating it as empty let the next
+    --register wipe the committed history and auto-champion the new policy."""
+    register_policy(_entry(policy_id="seg_a-1111"), registry_dir=tmp_path)
+    path = registry_path("seg_a", tmp_path)
+    path.write_text('{"segment": "seg_a", "policies": [BROKEN')
+    corrupted = path.read_text()
+    with pytest.raises(ValueError, match="Corrupted policy registry"):
+        load_registry("seg_a", tmp_path)
+    with pytest.raises(ValueError, match="Corrupted policy registry"):
+        register_policy(_entry(policy_id="seg_a-2222"), registry_dir=tmp_path)
+    assert path.read_text() == corrupted  # nothing overwrote the evidence
 
 
 def test_register_bootstraps_champion(tmp_path):
@@ -360,8 +409,39 @@ def test_better_blocked_when_added_cells_unobservable():
     assert "fail-closed" in cmp3.message
 
 
+def test_better_blocked_when_added_cell_has_only_incomplete_h6():
+    """Audit #3: an added cell whose only booked loans have NaN H6 is UNobservable
+    for the challenger's realized risk (dropped by _realized_metrics and the paired
+    bootstrap), so it must be treated exactly like a cell with no booked loans — not
+    counted as 'observed'. Before the fix the guard saw booked rows there, marked the
+    cell observed (unobserved=0), and let a BETTER verdict through."""
+    base = _shared_cohort()  # shared (1,10) + risky (9,10), all complete H6
+    # (5,10) HAS booked loans, but their H6 is incomplete (NaN) → risk unobservable there.
+    incomplete = pd.DataFrame(
+        {
+            "a": [5.0] * 25,
+            "b": [10.0] * 25,
+            "oa_amt_h0": 100.0,
+            "todu_30ever_h6": np.nan,
+            "todu_amt_pile_h6": np.nan,
+        }
+    )
+    cohort = pd.concat([base, incomplete], ignore_index=True)
+    champion = {(1.0, 10.0), (9.0, 10.0)}
+    challenger = {(1.0, 10.0), (5.0, 10.0)}  # drops risky (9,10), adds unobservable (5,10)
+
+    demand = pd.DataFrame({"a": [1.0] * 50 + [5.0] * 50, "b": 10.0, "oa_amt_h0": 100.0})
+    cmp = compare_policies(champion, challenger, cohort, ["a", "b"], 7.0, cohort_demand=demand)
+
+    # booked-but-incomplete must be treated as unobservable, exactly like no booked loans
+    assert cmp.n_added_cells_unobserved == 1
+    assert cmp.unobservable_added_share == pytest.approx(0.5)
+    assert cmp.verdict == "INCONCLUSIVE"
+    assert "BETTER blocked" in cmp.message
+
+
 def test_bin_edges_match_guard():
-    from src.policy_registry import bin_edges_match
+    from src.governance.policy_registry import bin_edges_match
 
     inf = float("inf")
     a = {"income_bin": [-inf, 2000.0, inf], "x": [0.0, 1.0]}
@@ -369,3 +449,196 @@ def test_bin_edges_match_guard():
     assert not bin_edges_match(a, {"income_bin": [-inf, 1750.0, inf], "x": [0.0, 1.0]})  # value changed
     assert not bin_edges_match(a, {"income_bin": [-inf, 2000.0, inf]})  # key missing
     assert not bin_edges_match(a, {"income_bin": [-inf, 1000.0, 2000.0, inf], "x": [0.0, 1.0]})  # count changed
+
+
+def test_zero_exposure_added_cell_is_unobservable_and_blocks_better():
+    """Audit F2: a 0/0 booked row (numerator=0, denominator=0) is an undefined rate
+    and must NOT count as an observed outcome — previously it did, letting BETTER
+    slip past the survivorship guard with ~91% of challenger demand in an
+    evidence-free added cell. 0/0 booked rows are real (13% of the current extract)."""
+    common = pd.DataFrame(
+        {
+            "a": [0.0] * 100,
+            "b": 10.0,
+            "oa_amt_h0": 100.0,
+            "todu_30ever_h6": [1.0] * 20 + [0.0] * 80,
+            "todu_amt_pile_h6": 700.0,
+        }
+    )
+    removed = pd.DataFrame(
+        {"a": [1.0] * 100, "b": 10.0, "oa_amt_h0": 100.0, "todu_30ever_h6": 100.0, "todu_amt_pile_h6": 700.0}
+    )
+    zero = pd.DataFrame({"a": [2.0], "b": 10.0, "oa_amt_h0": 100.0, "todu_30ever_h6": 0.0, "todu_amt_pile_h6": 0.0})
+    booked = pd.concat([common, removed, zero], ignore_index=True)
+    demand = pd.concat([booked, pd.DataFrame({"a": [2.0] * 1000, "b": 10.0, "oa_amt_h0": 100.0})], ignore_index=True)
+
+    champion = {(0.0, 10.0), (1.0, 10.0)}
+    challenger = {(0.0, 10.0), (2.0, 10.0)}  # adds the 0/0 cell
+    cmp = compare_policies(champion, challenger, booked, ["a", "b"], 7.0, cohort_demand=demand)
+
+    assert cmp.n_added_cells_unobserved == 1  # 0/0 is not evidence
+    assert cmp.unobservable_added_share == pytest.approx(0.909, abs=0.01)
+    assert cmp.verdict == "INCONCLUSIVE"  # BETTER blocked by the survivorship guard
+    assert "unobservable" in cmp.message
+
+
+def test_positive_exposure_added_cell_still_counts_as_observed():
+    """Complement to the F2 fix: a booked row with REAL exposure (den > 0) in the
+    added cell keeps the cell observed — the guard must not over-block."""
+    cohort = _shared_cohort()
+    champion = {(1.0, 10.0)}
+    challenger = {(1.0, 10.0), (9.0, 10.0)}  # (9,10) HAS booked loans with exposure
+    demand = pd.DataFrame({"a": [1.0] * 50 + [9.0] * 50, "b": 10.0, "oa_amt_h0": 100.0})
+    cmp = compare_policies(champion, challenger, cohort, ["a", "b"], 7.0, cohort_demand=demand)
+    assert cmp.n_added_cells_unobserved == 0
+    assert cmp.unobservable_added_share == pytest.approx(0.0)
+
+
+def test_changed_bin_edges_produce_a_new_policy_id(tmp_path):
+    """Audit F4: the policy id fingerprints the GRID (axes, sources, cutpoints) together
+    with the accepted cells — identical integer coordinates on different edges are
+    different policies, so registration + promotion cannot land on a stale entry."""
+    seg_dir = _build_run_tree(tmp_path, "seg_a")
+    s1 = _settings("seg_a")
+    s2 = _settings("seg_a")
+    s2.bins["a"].bin_edges = [0.0, 1.5, 3.0]  # changed cutpoints, same cell coordinates
+    e1 = build_policy_entry(seg_dir, s1, "_base")
+    e2 = build_policy_entry(seg_dir, s2, "_base")
+    assert e1.accepted_set_hash == e2.accepted_set_hash  # same coordinates...
+    assert e1.policy_id != e2.policy_id  # ...different policies
+
+    reg_dir = tmp_path / "registry"
+    register_policy(e1, registry_dir=reg_dir)
+    reg = register_policy(e2, make_champion=True, registry_dir=reg_dir)
+    assert len(reg["policies"]) == 2  # no silent no-op
+    champ = get_champion("seg_a", registry_dir=reg_dir)
+    assert champ.policy_id == e2.policy_id
+    assert champ.bin_edges["a"] == [0.0, 1.5, 3.0]  # the NEW grid is champion, not the stale one
+
+
+def test_changed_source_col_produces_a_new_policy_id(tmp_path):
+    """Same output axis name + same edges but a DIFFERENT raw score is a different grid."""
+    seg_dir = _build_run_tree(tmp_path, "seg_a")
+    s1 = _settings("seg_a")
+    s2 = _settings("seg_a")
+    for bc in (s1.bins or {}).values():
+        bc.source_col = "old_score"
+    for bc in (s2.bins or {}).values():
+        bc.source_col = "new_score"
+    e1 = build_policy_entry(seg_dir, s1, "_base")
+    e2 = build_policy_entry(seg_dir, s2, "_base")
+    assert e1.policy_id != e2.policy_id
+    assert e1.bin_sources != e2.bin_sources  # sources persisted on the entry
+
+
+def test_legacy_registry_entries_without_bin_sources_still_load():
+    entry = PolicyEntry.from_dict(
+        {
+            "policy_id": "seg-old8char",
+            "segment": "seg",
+            "variables": ["a"],
+            "bin_edges": {"a": [0.0, 1.0]},
+            "accepted_cells": [[1.0]],
+        }
+    )
+    assert entry.bin_sources == {}
+
+
+# --------------------------------------------------------------------------- #
+# Audit 2026-11-27 A5: live segment_filter values contain "/" (direct/pl/new)
+# --------------------------------------------------------------------------- #
+
+LIVE_FILTER = "direct/pl/new"
+
+
+def test_registry_file_is_flat_for_a_filter_with_slashes(tmp_path):
+    """Used verbatim, the filter created reports/policy_registry/direct/pl/new.json: --list globbed
+    only the top level and found nothing."""
+    register_policy(_entry(segment=LIVE_FILTER, policy_id="x-1111"), registry_dir=tmp_path)
+
+    assert [p.name for p in tmp_path.iterdir()] == ["direct_pl_new.json"]
+    assert registry_path(LIVE_FILTER, tmp_path) == tmp_path / "direct_pl_new.json"
+    reg = load_registry(LIVE_FILTER, tmp_path)
+    assert reg["segment"] == LIVE_FILTER  # the real filter is kept inside the file
+    assert get_champion(LIVE_FILTER, tmp_path).policy_id == "x-1111"
+
+
+def test_registry_written_under_the_old_nested_path_is_still_read(tmp_path):
+    legacy = tmp_path / "direct" / "pl" / "new.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(
+        json.dumps(
+            {"segment": LIVE_FILTER, "champion_policy_id": "x-1111", "policies": [_entry(LIVE_FILTER).to_dict()]}
+        )
+    )
+
+    assert load_registry(LIVE_FILTER, tmp_path)["champion_policy_id"] == "x-1111"
+    register_policy(_entry(segment=LIVE_FILTER, policy_id="x-2222"), registry_dir=tmp_path)
+    assert (tmp_path / "direct_pl_new.json").exists()  # history carried into the flat file
+    assert len(load_registry(LIVE_FILTER, tmp_path)["policies"]) == 2
+
+
+def test_two_filters_that_flatten_to_the_same_file_do_not_share_a_registry(tmp_path):
+    register_policy(_entry(segment="a/b_c", policy_id="x-1111"), registry_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="belongs to segment"):
+        load_registry("a_b/c", tmp_path)
+
+
+@pytest.mark.parametrize("first, second", [("direct/pl", "direct_pl"), ("direct_pl", "direct/pl")])
+def test_collision_is_refused_whatever_the_registration_order(tmp_path, first, second):
+    """A literal filter equal to another filter's flattened name must not join its registry."""
+    register_policy(_entry(segment=first, policy_id="x-1111"), registry_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="belongs to segment"):
+        register_policy(_entry(segment=second, policy_id="y-2222"), registry_dir=tmp_path)
+    assert len(load_registry(first, tmp_path)["policies"]) == 1
+
+
+def test_comparison_report_is_written_for_a_filter_with_slashes(tmp_path):
+    """policy_compare_direct/pl/new_base.csv raised OSError and aborted the whole --compare run."""
+    cmp = _comparison()
+    cmp.segment = LIVE_FILTER
+
+    paths = write_comparison_report(cmp, tmp_path)
+
+    assert paths["aggregate"] == tmp_path / "policy_compare_direct_pl_new_base.csv"
+    assert pd.read_csv(paths["aggregate"]).loc[0, "segment"] == LIVE_FILTER
+    assert paths["celldiff"].exists()
+
+
+def test_list_resolves_a_segment_name_to_its_registry(tmp_path, monkeypatch):
+    """-s takes segment NAMES (output dir names); the registry is keyed by the segment filter."""
+    import run_policy_registry as runner
+
+    registry_dir, data_dir = tmp_path / "registry", tmp_path / "output"
+    register_policy(_entry(segment=LIVE_FILTER, policy_id="x-1111"), registry_dir=registry_dir)
+    register_policy(_entry(segment="other/seg", policy_id="y-1111"), registry_dir=registry_dir)
+    (data_dir / "direct-pl-new").mkdir(parents=True)
+    (data_dir / "direct-pl-new" / "config_segment.toml").write_text(
+        f'[preprocessing]\nsegment_filter = "{LIVE_FILTER}"\n', encoding="utf-8"
+    )
+
+    assert runner.list_all(data_dir, None, registry_dir) == 2
+    assert runner.list_all(data_dir, ["direct-pl-new"], registry_dir) == 1
+    assert runner.list_all(data_dir, ["no-such-segment"], registry_dir) == 0
+
+
+def test_compare_defaults_to_each_segments_own_maturity():
+    """A7: the backtest uses settings.mr_maturity_months (#64); the policy comparison hard-coded 6,
+    so the two governance tools could evaluate different windows for the same segment."""
+    import inspect
+
+    import run_policy_registry as runner
+
+    assert inspect.signature(runner.compare_all).parameters["maturity_months"].default is None
+    assert runner._segment_maturity(None, SimpleNamespace(mr_maturity_months=9)) == 9
+    assert runner._segment_maturity(4, SimpleNamespace(mr_maturity_months=9)) == 4
+
+
+def test_summary_states_the_paired_bootstrap_rule(tmp_path):
+    """A7: the narrative still described the superseded 'fully separated CIs' rule."""
+    text = write_comparison_consolidated([_comparison()], tmp_path)["summary"].read_text(encoding="utf-8")
+
+    assert "paired" in text.lower()
+    assert "fully separated" not in text

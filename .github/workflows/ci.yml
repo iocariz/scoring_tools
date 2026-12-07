@@ -8,14 +8,16 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Supersede stale runs of a pull request, but never cancel a run on main: two merges in a
+  # row left main without a single completed run (2026-12-02).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -46,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -57,7 +59,7 @@ jobs:
           python-version: "3.12"
 
       - name: Cache uv dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.cache/uv
           key: ${{ runner.os }}-uv-${{ hashFiles('pyproject.toml') }}
@@ -95,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -107,7 +109,11 @@ jobs:
           push: false
           tags: scoring-tools:${{ github.sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # The cache is an optimisation. Some runs get a token that cannot write it (for
+          # instance a pull_request run whose branch was merged and deleted meanwhile): the
+          # image builds and the export then fails with "cache write denied: token has no
+          # writable scopes". ignore-error keeps that from failing the job.
+          cache-to: type=gha,mode=max,ignore-error=true
 
       - name: Test Docker image
         run: |

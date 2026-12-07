@@ -1,7 +1,6 @@
-"""Unit tests for src/dashboard_data.py (R2 todo #64).
+"""Unit tests for src/report/dashboard_data.py (R2 todo #64).
 
-Covers the shared data-loading helpers that dashboard.py and
-gradio_dashboard.py both import. Each helper is exercised against a
+Covers the shared data-loading helpers the dashboards import. Each helper is exercised against a
 synthetic output tree so behaviour is pinned regardless of which
 dashboard runs it.
 """
@@ -15,7 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import pytest
 
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     SCENARIO_ORDER,
     get_available_segments,
     get_data_dir,

@@ -4,16 +4,16 @@ from dataclasses import dataclass
 import pandas as pd
 from loguru import logger
 
-from src.config import OutputPaths, PreprocessingSettings
-from src.data_quality import run_data_quality_checks
-from src.plots import (
+from src.core.config import OutputPaths, PreprocessingSettings
+from src.data.data_quality import run_data_quality_checks
+from src.data.preprocess_improved import complete_preprocessing_pipeline, filter_by_date
+from src.data.stress import calculate_per_bin_stress_factors, calculate_stress_factor
+from src.report.plots import (
     calculate_and_plot_transformation_rate,
     calculate_per_bin_transformation_rate,
     plot_bin_threshold_diagnostic,
     plot_risk_vs_production,
 )
-from src.preprocess_improved import complete_preprocessing_pipeline, filter_by_date
-from src.utils import calculate_per_bin_stress_factors, calculate_stress_factor
 
 
 @dataclass
@@ -112,7 +112,12 @@ def run_preprocessing_phase(
         logger.info(f"[{segment}] stress_mode=disabled — stress factor set to 1.0")
     elif stress_mode == "per_bin":
         stress_factor = 1.0  # scalar is neutral; per-bin DF carries the adjustment
-        per_bin_stress = calculate_per_bin_stress_factors(data_booked, settings.variables)
+        per_bin_stress = calculate_per_bin_stress_factors(
+            data_booked,
+            settings.variables,
+            prior_strength=settings.stress_per_bin_prior_strength,
+            max_factor=settings.stress_per_bin_max_factor,
+        )
         logger.info(
             f"[{segment}] stress_mode=per_bin — "
             f"{len(per_bin_stress)} bins, mean={per_bin_stress['stress_factor'].mean():.3f}"

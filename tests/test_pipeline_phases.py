@@ -5,6 +5,7 @@ These modules are thin orchestration glue — we verify the gating semantics
 failures are swallowed as "non-blocking". Heavy dependencies are mocked.
 """
 
+import os
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -15,7 +16,7 @@ import src.pipeline.config_loader as config_loader_module
 import src.pipeline.ri_optimizer as ri_optimizer_module
 import src.pipeline.scenarios as scenarios_module
 import src.pipeline.sensitivity as sensitivity_module
-from src.config import OutputPaths, PreprocessingSettings
+from src.core.config import OutputPaths, PreprocessingSettings
 
 
 def make_settings(**overrides):
@@ -107,23 +108,23 @@ class TestRunSensitivityPhase:
         fake_grid.cell_data = np.zeros((2, 4))
 
         monkeypatch.setattr(
-            "src.optimization_utils.CellGrid.from_summary",
+            "src.optimize.optimization_utils.CellGrid.from_summary",
             classmethod(lambda cls, df, variables: fake_grid),
         )
         monkeypatch.setattr(
-            "src.optimization_utils.milp_solve_cutoffs",
+            "src.optimize.optimization_utils.milp_solve_cutoffs",
             lambda *a, **kw: np.array([1, 0]),
         )
         monkeypatch.setattr(
-            "src.sensitivity.run_sensitivity_analysis",
+            "src.analysis.sensitivity.run_sensitivity_analysis",
             lambda *a, **kw: pd.DataFrame({"level": [0.1], "swap_in": [42.0]}),
         )
         monkeypatch.setattr(
-            "src.sensitivity.sensitivity_cell_detail",
+            "src.analysis.sensitivity.sensitivity_cell_detail",
             lambda *a, **kw: pd.DataFrame({"cell": [0], "impact": [1.0]}),
         )
         monkeypatch.setattr(
-            "src.sensitivity.compute_cell_marginal_impact",
+            "src.analysis.sensitivity.compute_cell_marginal_impact",
             lambda *a, **kw: pd.DataFrame({"cell": [0], "marginal": [0.5]}),
         )
 
@@ -141,11 +142,11 @@ class TestRunSensitivityPhase:
         fake_grid = MagicMock()
         fake_grid.cell_data = np.zeros((2, 4))
         monkeypatch.setattr(
-            "src.optimization_utils.CellGrid.from_summary",
+            "src.optimize.optimization_utils.CellGrid.from_summary",
             classmethod(lambda cls, df, variables: fake_grid),
         )
         monkeypatch.setattr(
-            "src.optimization_utils.milp_solve_cutoffs",
+            "src.optimize.optimization_utils.milp_solve_cutoffs",
             lambda *a, **kw: None,
         )
 
@@ -158,7 +159,7 @@ class TestRunSensitivityPhase:
         output = OutputPaths(base_dir=tmp_path)
 
         monkeypatch.setattr(
-            "src.optimization_utils.CellGrid.from_summary",
+            "src.optimize.optimization_utils.CellGrid.from_summary",
             classmethod(lambda cls, df, variables: (_ for _ in ()).throw(RuntimeError("boom"))),
         )
         # Should not raise
@@ -215,18 +216,18 @@ class TestRunRiOptimizerPhase:
         data_demand = pd.DataFrame({"mis_date": pd.to_datetime(["2024-01-01"])})
 
         monkeypatch.setattr(
-            "src.inference_optimized.compute_pre_reject_inference_data",
+            "src.model.inference_optimized.compute_pre_reject_inference_data",
             lambda **kw: (pd.DataFrame({"x": [1]}), pd.DataFrame({"y": [2]})),
         )
         monkeypatch.setattr(
-            "src.reject_inference.compute_acceptance_rates",
+            "src.optimize.reject_inference.compute_acceptance_rates",
             lambda *a, **kw: pd.DataFrame({"rate": [0.5]}),
         )
 
         best = {"uplift_factor": 1.2, "max_risk_multiplier": 1.4, "error": 0.01}
         results_df = pd.DataFrame({"uplift_factor": [1.2], "max_risk_multiplier": [1.4], "is_best": [True]})
         monkeypatch.setattr(
-            "src.reject_inference_optimizer.run_reject_inference_optimization",
+            "src.optimize.reject_inference_optimizer.run_reject_inference_optimization",
             lambda *a, **kw: (results_df, best),
         )
 
@@ -249,7 +250,7 @@ class TestRunRiOptimizerPhase:
     def test_exception_is_non_blocking(self, monkeypatch, tmp_path):
         settings = make_settings(run_ri_optimizer=True, reject_inference_method="parceling")
         monkeypatch.setattr(
-            "src.inference_optimized.compute_pre_reject_inference_data",
+            "src.model.inference_optimized.compute_pre_reject_inference_data",
             lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")),
         )
         result = ri_optimizer_module.run_ri_optimizer_phase(
@@ -279,11 +280,11 @@ class TestRunRiOptimizerPhase:
         calls: list[str] = []
 
         monkeypatch.setattr(
-            "src.inference_optimized.compute_pre_reject_inference_data",
+            "src.model.inference_optimized.compute_pre_reject_inference_data",
             lambda **kw: (pd.DataFrame({"x": [1]}), pd.DataFrame({"y": [2]})),
         )
         monkeypatch.setattr(
-            "src.reject_inference.compute_acceptance_rates",
+            "src.optimize.reject_inference.compute_acceptance_rates",
             lambda *a, **kw: pd.DataFrame({"rate": [0.5]}),
         )
 
@@ -296,11 +297,11 @@ class TestRunRiOptimizerPhase:
             return pd.DataFrame(), {}
 
         monkeypatch.setattr(
-            "src.reject_inference_optimizer.run_reject_inference_optimization_optuna",
+            "src.optimize.reject_inference_optimizer.run_reject_inference_optimization_optuna",
             fake_optuna,
         )
         monkeypatch.setattr(
-            "src.reject_inference_optimizer.run_reject_inference_optimization",
+            "src.optimize.reject_inference_optimizer.run_reject_inference_optimization",
             fake_grid,
         )
 
@@ -463,3 +464,99 @@ class TestRunScenarioAnalysisEarlyExit:
         )
 
         assert result.empty
+
+
+class TestSlashedSegmentPaths:
+    """Segment filters use the raw segment_cut_off value (e.g. 'direct/pl/known/nopremium/a-b').
+    The '/' must NOT leak into trend/monthly-metrics filenames (it created non-existent
+    sub-directories and crashed the writes)."""
+
+    def test_monthly_metrics_and_trend_paths_have_no_slash(self, tmp_path):
+        output = OutputPaths(base_dir=tmp_path)
+        seg = "direct/pl/known/nopremium/a-b"
+        for path in (
+            output.monthly_metrics_csv(seg),
+            output.metric_trends_html(seg),
+            output.trend_anomalies_csv(seg),
+        ):
+            fname = path.rsplit("/", 1)[-1]  # basename
+            assert "/" not in fname
+            assert "direct_pl_known_nopremium_a-b" in fname  # slashes -> underscores
+
+    def test_plain_segment_name_unchanged(self, tmp_path):
+        output = OutputPaths(base_dir=tmp_path)
+        assert output.monthly_metrics_csv("seg_a").endswith("monthly_metrics_seg_a.csv")
+
+
+class TestMirrorMrArtifacts:
+    """_mirror_mr_artifacts copies the base scenario's MR artifacts from the '_base' suffix to the
+    default '' names so both sets are byte-identical (replaces a redundant second process_mr_period
+    run that could diverge under a time-limited re-optimization MILP)."""
+
+    def test_mirrors_all_mr_artifacts_byte_identical(self, tmp_path):
+        output = OutputPaths(base_dir=tmp_path)
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "images").mkdir(parents=True, exist_ok=True)
+
+        path_fns = [
+            output.mr_summary_csv,
+            output.mr_optimal_solution_csv,
+            output.mr_risk_production_summary_csv,
+            output.mr_cutoff_summary_wide_csv,
+            output.mr_risk_comparison_csv,
+            output.stability_psi_csv,
+            output.drift_alerts_json,
+            output.mr_cutoff_drift_html,
+            output.stability_report_html,
+        ]
+        # Write distinct content to each "_base" artifact.
+        for i, fn in enumerate(path_fns):
+            with open(fn("_base"), "w") as f:
+                f.write(f"content-{i}\n")
+
+        scenarios_module._mirror_mr_artifacts(output, src_suffix="_base", dst_suffix="")
+
+        for i, fn in enumerate(path_fns):
+            dst = fn("")
+            assert os.path.exists(dst), f"default-named MR artifact not mirrored: {dst}"
+            with open(dst) as f:
+                assert f.read() == f"content-{i}\n"  # byte-identical to the "_base" source
+
+    def test_missing_source_is_skipped_no_crash(self, tmp_path):
+        output = OutputPaths(base_dir=tmp_path)
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "images").mkdir(parents=True, exist_ok=True)
+        # No "_base" files exist → nothing to copy, must not raise or create default files.
+        scenarios_module._mirror_mr_artifacts(output, src_suffix="_base", dst_suffix="")
+        assert not os.path.exists(output.mr_summary_csv(""))
+
+
+class TestSelectTargetNoBankersRound:
+    """_select_target normalizes the SELECTION risk target without the old banker's round(x,1)
+    that quantized sub-decimal targets and collapsed sub-0.1-step scenarios (audit #38)."""
+
+    def test_preserves_sub_decimal_target(self):
+        # Old round(1.25, 1) == 1.2 (banker's) → selected too tight. Now the exact target survives.
+        assert scenarios_module._select_target(1.25) == 1.25
+        assert round(1.25, 1) == 1.2  # documents the old (wrong) behavior
+
+    def test_sub_decimal_step_scenarios_stay_distinct(self):
+        # optimum_risk=1.2, risk_step=0.05 → pessimistic/base/optimistic = 1.15/1.2/1.25.
+        base = 1.2
+        step = 0.05
+        targets = [scenarios_module._select_target(t) for t in (base - step, base, base + step)]
+        assert len(set(targets)) == 3, f"targets collapsed: {targets}"
+        # The old round(x,1) rule collapsed targets: base(1.2) and optimistic(1.25→1.2) merge.
+        old = [round(t, 1) for t in (base - step, base, base + step)]
+        assert len(set(old)) < 3, f"expected the old rule to collapse targets, got {old}"
+
+    def test_cleans_float_noise_and_is_noop_on_1decimal_configs(self):
+        # base ± step introduces binary-float noise: 1.2 - 0.1 == 1.0999999999999999.
+        pess = 1.2 - 0.1
+        assert pess != 1.1  # the raw float is not exactly 1.1
+        # _select_target cleans it to exactly 1.1 — byte-identical to the OLD round(pess, 1).
+        assert scenarios_module._select_target(pess) == 1.1
+        assert scenarios_module._select_target(pess) == round(pess, 1)
+        # And on any 1-decimal target the two rules agree (proves no-op on current configs).
+        for t in (0.8, 1.1, 1.2, 1.3, 1.4):
+            assert scenarios_module._select_target(t) == round(t, 1)

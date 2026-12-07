@@ -14,7 +14,7 @@ import src.pipeline.inference as inference_module
 # so test monkey-patches must target the new module.
 import src.pipeline.preprocessing as preprocessing_module
 import src.pipeline.reporting as reporting_module
-from src.config import OutputPaths, PreprocessingSettings
+from src.core.config import OutputPaths, PreprocessingSettings
 
 
 class DummyFigure:
@@ -362,97 +362,58 @@ class TestRunInferencePhase:
         assert captured["todu_average_inference"]["variables"] == settings.variables
         assert captured["todu_average_inference"]["model_output_path"] == output.todu_model_joblib
 
+    # window [2024-01-01 .. 2024-12-31]; 2 pre-window + 3 in-window + 2 post-window (MR-like)
+    _TRAIN_DATES = ["2023-06-01", "2023-12-31", "2024-03-01", "2024-06-01", "2024-12-31", "2025-02-01", "2025-06-01"]
+
+    def _capture_training_data(self, monkeypatch, tmp_path, settings):
+        output = OutputPaths(base_dir=tmp_path)
+        captured = {}
+        data_clean = pd.DataFrame({"mis_date": pd.to_datetime(self._TRAIN_DATES), "x": range(7)})
+
+        def fake_inference_pipeline(**kwargs):
+            captured["inference_pipeline"] = kwargs["data"]
+            return {"best_model_info": {"name": "Ridge", "model_type": "ridge", "cv_mean_r2": 0.6, "cv_std_r2": 0.03}}
+
+        def fake_todu_average_inference(**kwargs):
+            captured["todu_average_inference"] = kwargs["data"]
+            return None, "todu", None
+
+        monkeypatch.setattr(inference_module, "inference_pipeline", fake_inference_pipeline)
+        monkeypatch.setattr(inference_module, "todu_average_inference", fake_todu_average_inference)
+        inference_module.run_inference_phase(data_clean, settings, output=output)
+        return captured
+
+    def test_training_excludes_post_window_by_default(self, monkeypatch, tmp_path):
+        """Audit #1: by default the risk AND exposure models train on all MATURE applications
+        UP TO date_fin_book_obs — the mandatory upper bound drops the post-window MR/holdout
+        cohort (immature H6) but KEEPS pre-window applications (older → H6 realized)."""
+        captured = self._capture_training_data(monkeypatch, tmp_path, make_settings())
+        for key in ("inference_pipeline", "todu_average_inference"):
+            d = captured[key]
+            assert len(d) == 5, f"{key}: expected 5 rows (all up to 2024-12-31), got {len(d)}"
+            assert d["mis_date"].max() <= pd.Timestamp("2024-12-31")  # post-window excluded
+            assert d["mis_date"].min() < pd.Timestamp("2024-01-01")  # pre-window KEPT (mature)
+
+    def test_train_from_date_ini_applies_lower_bound(self, monkeypatch, tmp_path):
+        """train_from_date_ini=True adds the lower bound → training restricted to the full
+        observation window [date_ini_book_obs, date_fin_book_obs] (both bounds)."""
+        captured = self._capture_training_data(monkeypatch, tmp_path, make_settings(train_from_date_ini=True))
+        for key in ("inference_pipeline", "todu_average_inference"):
+            d = captured[key]
+            assert len(d) == 3, f"{key}: expected 3 in-window rows, got {len(d)}"
+            assert d["mis_date"].min() >= pd.Timestamp("2024-01-01")
+            assert d["mis_date"].max() <= pd.Timestamp("2024-12-31")
+
 
 class TestRunOptimizationPhase:
-    def test_uses_fixed_cutoff_legacy_path(self, monkeypatch, tmp_path):
-        settings = make_settings(
-            fixed_cutoffs={
-                "sc_octroi_new_clus": [1.0, 2.0],
-                "new_efx_clus": [1.0, 2.0],
-            }
-        )
-        output = OutputPaths(base_dir=tmp_path)
-        output.ensure_dirs()
-        captured = {}
-        summary_desagregado = pd.DataFrame(
-            {
-                "sc_octroi_new_clus": [1, 2],
-                "new_efx_clus": [1, 2],
-                "oa_amt_h0": [1000.0, 2000.0],
-                "todu_30ever_h6": [10.0, 20.0],
-                "todu_amt_pile_h6": [100.0, 200.0],
-            }
-        )
-
-        monkeypatch.setattr(
-            optimization_module,
-            "run_optimization_pipeline",
-            lambda **kwargs: summary_desagregado.copy(),
-        )
-
-        def fake_create_fixed_cutoff_solution(**kwargs):
-            captured["create_fixed_cutoff_solution"] = kwargs
-            return pd.DataFrame({"sol_fac": [0], "1": [1.0], "2": [2.0]})
-
-        def fake_kpi_of_fact_sol(**kwargs):
-            captured["kpi_of_fact_sol"] = kwargs
-            return pd.DataFrame(
-                {
-                    "sol_fac": [0],
-                    "oa_amt_h0": [2500.0],
-                    "todu_30ever_h6": [25.0],
-                    "todu_amt_pile_h6": [250.0],
-                    "b2_ever_h6": [70.0],
-                }
-            )
-
-        def fail_trace_pareto_frontier(**kwargs):
-            raise AssertionError("trace_pareto_frontier should not run for fixed cutoffs")
-
-        monkeypatch.setattr(optimization_module, "create_fixed_cutoff_solution", fake_create_fixed_cutoff_solution)
-        monkeypatch.setattr(optimization_module, "kpi_of_fact_sol", fake_kpi_of_fact_sol)
-        monkeypatch.setattr(optimization_module, "trace_pareto_frontier", fail_trace_pareto_frontier)
-
-        result = optimization_module.run_optimization_phase(
-            data_booked=pd.DataFrame(),
-            data_demand=pd.DataFrame(),
-            risk_inference={},
-            reg_todu_amt_pile="reg",
-            stress_factor=1.0,
-            tasa_fin=1.0,
-            settings=settings,
-            annual_coef=1.0,
-            output=output,
-        )
-
-        data_summary_desagregado, data_summary, data_summary_sample_no_opt, values_per_var, grid, pareto_masks, _ = (
-            result
-        )
-        assert list(values_per_var["sc_octroi_new_clus"]) == [1, 2]
-        # Regression (2-var fixed-cutoff grid): the legacy kpi_of_fact_sol path
-        # must still build a CellGrid + per-cell mask, else downstream loses the
-        # acceptance/score grid, accepted_cells, and the cutoff_summary
-        # `accepted` column (all gated on grid/mask being non-None in
-        # scenarios.py). This previously asserted grid is None / pareto_masks [].
-        assert grid is not None
-        assert len(pareto_masks) == 1
-        assert len(pareto_masks[0]) == len(grid.cell_data)
-        assert data_summary_sample_no_opt.equals(data_summary)
-        assert "b2_ever_h6" in data_summary_desagregado.columns
-        assert "text" in data_summary_desagregado.columns
-        assert data_summary["sol_fac"].tolist() == [0]
-        assert captured["create_fixed_cutoff_solution"]["inv_var1"] is False
-        assert Path(output.pareto_solutions_csv).exists()
-
     def test_fixed_cutoff_2var_builds_grid_and_mask(self, monkeypatch, tmp_path):
         """Regression: a 2-var fixed-cutoff run returns a real CellGrid + per-cell mask.
 
         The acceptance/score grid, accepted_cells_base.csv, and the
         cutoff_summary_wide.csv ``accepted`` column are all gated downstream on
         ``grid is not None and selected_mask is not None`` (scenarios.py). The
-        legacy 2-var ``kpi_of_fact_sol`` branch used to leave grid=None, which
-        silently dropped every one of those artifacts for fixed-cutoff segments.
-        The per-octroi-bin cutoffs must actually be applied to the mask.
+        per-octroi-bin cutoffs must actually be applied to the mask, and the KPIs
+        must describe that same mask.
         """
         # octroi 1 -> accept efx <= 1 ; octroi 2 -> accept efx <= 2 (inv_vars empty)
         settings = make_settings(
@@ -477,25 +438,10 @@ class TestRunOptimizationPhase:
             "run_optimization_pipeline",
             lambda **kwargs: summary_desagregado.copy(),
         )
-        # The KPIs come from the (validated) legacy path — mock them out so the
-        # test pins only the grid/mask construction, the actual regression.
         monkeypatch.setattr(
             optimization_module,
-            "create_fixed_cutoff_solution",
-            lambda **kwargs: pd.DataFrame({"sol_fac": [0], "1": [1.0], "2": [2.0]}),
-        )
-        monkeypatch.setattr(
-            optimization_module,
-            "kpi_of_fact_sol",
-            lambda **kwargs: pd.DataFrame(
-                {
-                    "sol_fac": [0],
-                    "oa_amt_h0": [6000.0],
-                    "todu_30ever_h6": [60.0],
-                    "todu_amt_pile_h6": [600.0],
-                    "b2_ever_h6": [70.0],
-                }
-            ),
+            "trace_pareto_frontier",
+            lambda **kwargs: pytest.fail("trace_pareto_frontier must not run for fixed cutoffs"),
         )
 
         result = optimization_module.run_optimization_phase(
@@ -516,6 +462,8 @@ class TestRunOptimizationPhase:
         assert len(mask) == len(result.grid.cell_data)
         # (1,1) accept, (1,2) reject, (2,1) accept, (2,2) accept -> 3 of 4 cells.
         assert int(mask.sum()) == 3
+        # KPIs come from the same mask (evaluate_solution): production of the 3 accepted cells.
+        assert result.data_summary["oa_amt_h0"].iloc[0] == pytest.approx(1000.0 + 3000.0 + 4000.0)
 
     def test_uses_trace_pareto_frontier_for_non_fixed_path(self, monkeypatch, tmp_path):
         settings = make_settings(
@@ -581,204 +529,32 @@ class TestRunOptimizationPhase:
         assert captured["trace_pareto_frontier"]["milp_time_limit"] == pytest.approx(12.0)
         assert Path(output.pareto_solutions_csv).exists()
 
-    def test_legacy_enumeration_runtime_error_falls_back_to_ga(self, monkeypatch, tmp_path):
-        """If legacy enumeration would explode, pipeline should try GA instead of crashing."""
-        settings = make_settings(pareto_n_points=5)
-        output = OutputPaths(base_dir=tmp_path)
-        output.ensure_dirs()
-
-        # Minimal base surface for values_per_var (used before the failing enumeration)
-        summary_desagregado = pd.DataFrame(
-            {
-                "sc_octroi_new_clus": [1, 2],
-                "new_efx_clus": [1, 2],
-                "oa_amt_h0": [1200.0, 1800.0],
-                "todu_30ever_h6": [12.0, 18.0],
-                "todu_amt_pile_h6": [120.0, 180.0],
-            }
-        )
-
-        monkeypatch.setattr(
-            optimization_module,
-            "run_optimization_pipeline",
-            lambda **kwargs: summary_desagregado.copy(),
-        )
-
-        # Force Pareto sweep to return nothing → triggers legacy enumeration.
-        dummy_grid = object()
-        monkeypatch.setattr(
-            optimization_module,
-            "trace_pareto_frontier",
-            lambda **kwargs: (pd.DataFrame(), dummy_grid, []),
-        )
-
-        # Legacy enumeration should fail fast.
-        monkeypatch.setattr(
-            optimization_module,
-            "get_fact_sol",
-            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("too many combinations")),
-        )
-
-        # Mock GA fallback and add_bin_columns to avoid depending on pymoo/grid internals.
-        fake_pareto_df = pd.DataFrame({"sol_fac": [0], "oa_amt_h0": [999.0], "b2_ever_h6": [1.23]})
-        fake_masks = [[1, 0]]
-
-        import src.optimization_utils as optimization_utils_module
-
-        monkeypatch.setattr(
-            optimization_utils_module,
-            "_ga_pareto_fallback",
-            lambda grid, inv_vars, multiplier, indicators, n_points, **kwargs: (fake_pareto_df, dummy_grid, fake_masks),
-        )
-
-        def fake_add_bin_columns(df, pareto_masks, grid, inv_vars):
-            out = df.copy()
-            out["1"] = [2.0]  # backward compat column
-            return out
-
-        monkeypatch.setattr(optimization_module, "add_bin_columns", fake_add_bin_columns)
-
-        result = optimization_module.run_optimization_phase(
-            data_booked=pd.DataFrame(),
-            data_demand=pd.DataFrame(),
-            risk_inference={},
-            reg_todu_amt_pile="reg",
-            stress_factor=1.0,
-            tasa_fin=1.0,
-            settings=settings,
-            annual_coef=1.0,
-            output=output,
-        )
-
-        _, data_summary, data_summary_sample_no_opt, _, grid, pareto_masks, _ = result
-        assert data_summary_sample_no_opt.empty
-        assert grid is dummy_grid
-        assert pareto_masks == fake_masks
-        assert "b2_ever_h6" in data_summary.columns
-        assert Path(output.pareto_solutions_csv).exists()
-
 
 class TestInvVar1ReachesKpiEvaluation:
-    def test_fixed_cutoff_path_passes_inv_var1(self, monkeypatch, tmp_path):
-        """Audit #37: with variables[1] inverted, the fixed-cutoff path computed
-        inv_var1 for solution VALIDATION but not for the KPI evaluation — the
-        frontier KPIs summed the var1 <= cutoff side while audit/bootstrap/MR
-        classified var1 >= cutoff."""
+    def test_fixed_cutoff_kpis_use_inverted_side(self, monkeypatch, tmp_path):
+        """Audit #37: with variables[1] inverted, the fixed-cutoff KPIs must sum the
+        var1 >= cutoff side — the same policy audit/bootstrap/MR classify."""
         settings = make_settings(
             fixed_cutoffs={
                 "sc_octroi_new_clus": [1.0, 2.0],
-                "new_efx_clus": [1.0, 2.0],
+                "new_efx_clus": [2.0, 1.0],  # non-increasing: valid for an inverted var
             },
             inv_vars=["new_efx_clus"],  # variables[1] inverted
         )
         output = OutputPaths(base_dir=tmp_path)
         output.ensure_dirs()
-        captured = {}
         summary_desagregado = pd.DataFrame(
             {
-                "sc_octroi_new_clus": [1, 2],
-                "new_efx_clus": [1, 2],
-                "oa_amt_h0": [1000.0, 2000.0],
-                "todu_30ever_h6": [10.0, 20.0],
-                "todu_amt_pile_h6": [100.0, 200.0],
+                "sc_octroi_new_clus": [1, 1, 2, 2],
+                "new_efx_clus": [1, 2, 1, 2],
+                "oa_amt_h0": [1000.0, 2000.0, 3000.0, 4000.0],
+                "todu_30ever_h6": [10.0, 20.0, 30.0, 40.0],
+                "todu_amt_pile_h6": [100.0, 200.0, 300.0, 400.0],
             }
         )
         monkeypatch.setattr(
             optimization_module, "run_optimization_pipeline", lambda **kwargs: summary_desagregado.copy()
         )
-        monkeypatch.setattr(
-            optimization_module,
-            "create_fixed_cutoff_solution",
-            lambda **kwargs: pd.DataFrame({"sol_fac": [0], "1": [1.0], "2": [2.0]}),
-        )
-
-        def fake_kpi_of_fact_sol(**kwargs):
-            captured["kpi"] = kwargs
-            return pd.DataFrame(
-                {
-                    "sol_fac": [0],
-                    "oa_amt_h0": [2500.0],
-                    "todu_30ever_h6": [25.0],
-                    "todu_amt_pile_h6": [250.0],
-                    "b2_ever_h6": [70.0],
-                }
-            )
-
-        monkeypatch.setattr(optimization_module, "kpi_of_fact_sol", fake_kpi_of_fact_sol)
-
-        optimization_module.run_optimization_phase(
-            data_booked=pd.DataFrame(),
-            data_demand=pd.DataFrame(),
-            risk_inference={},
-            reg_todu_amt_pile="reg",
-            stress_factor=1.0,
-            tasa_fin=1.0,
-            settings=settings,
-            annual_coef=1.0,
-            output=output,
-        )
-
-        assert captured["kpi"].get("inv_var1") is True, (
-            "inv_var1 must reach the KPI evaluation (audit #37) — without it the "
-            "frontier sums the wrong side of the cutoff for inverted var1"
-        )
-
-
-class TestLegacyEnumerationSkippedWithConstraints:
-    def test_2var_with_swapin_cap_skips_constraint_blind_legacy_enum(self, monkeypatch, tmp_path):
-        """Audit #36: the legacy 2-var enumeration cannot express cell pins or
-        swap-in caps; with such constraints active the empty-MILP fallback must
-        go to the constraint-aware GA instead."""
-        settings = make_settings(pareto_n_points=5, max_swapin_production_pct=30.0)
-        output = OutputPaths(base_dir=tmp_path)
-        output.ensure_dirs()
-
-        summary_desagregado = pd.DataFrame(
-            {
-                "sc_octroi_new_clus": [1, 2],
-                "new_efx_clus": [1, 2],
-                "oa_amt_h0": [1200.0, 1800.0],
-                "todu_30ever_h6": [12.0, 18.0],
-                "todu_amt_pile_h6": [120.0, 180.0],
-            }
-        )
-        monkeypatch.setattr(
-            optimization_module,
-            "run_optimization_pipeline",
-            lambda **kwargs: summary_desagregado.copy(),
-        )
-
-        dummy_grid = object()
-        monkeypatch.setattr(
-            optimization_module,
-            "trace_pareto_frontier",
-            lambda **kwargs: (pd.DataFrame(), dummy_grid, []),
-        )
-
-        def legacy_must_not_run(*args, **kwargs):
-            raise AssertionError("legacy enumeration must not run with swap-in caps active")
-
-        monkeypatch.setattr(optimization_module, "get_fact_sol", legacy_must_not_run)
-
-        captured_ga = {}
-        fake_pareto_df = pd.DataFrame({"sol_fac": [0], "oa_amt_h0": [999.0], "b2_ever_h6": [1.23]})
-        fake_masks = [[1, 0]]
-
-        import src.optimization_utils as optimization_utils_module
-
-        def fake_ga(grid, inv_vars, multiplier, indicators, n_points, **kwargs):
-            captured_ga.update(kwargs)
-            return fake_pareto_df, dummy_grid, fake_masks
-
-        monkeypatch.setattr(optimization_utils_module, "_ga_pareto_fallback", fake_ga)
-
-        def fake_add_bin_columns(df, pareto_masks, grid, inv_vars):
-            out = df.copy()
-            out["1"] = [2.0]
-            return out
-
-        monkeypatch.setattr(optimization_module, "add_bin_columns", fake_add_bin_columns)
-
         result = optimization_module.run_optimization_phase(
             data_booked=pd.DataFrame(),
             data_demand=pd.DataFrame(),
@@ -790,13 +566,43 @@ class TestLegacyEnumerationSkippedWithConstraints:
             annual_coef=1.0,
             output=output,
         )
+        # octroi 1: efx >= 2 -> (1,2); octroi 2: efx >= 1 -> (2,1), (2,2)
+        assert result.data_summary["oa_amt_h0"].iloc[0] == pytest.approx(2000.0 + 3000.0 + 4000.0)
 
-        _, _, _, _, grid, pareto_masks, _ = result
-        assert grid is dummy_grid
-        assert pareto_masks == fake_masks
-        # the GA fallback received the constraints the MILP path was given
-        assert captured_ga["max_swapin_production_pct"] == pytest.approx(30.0)
-        assert "fixed_cells" in captured_ga
+
+class TestEmptyFrontierFailsLoudly:
+    def test_no_feasible_milp_solution_raises(self, monkeypatch, tmp_path):
+        """No GA / legacy-enumeration fallback: an infeasible MILP stops the segment with
+        an actionable error instead of optimizing under dropped constraints (audit #36)."""
+        settings = make_settings(pareto_n_points=5, max_swapin_production_pct=30.0)
+        output = OutputPaths(base_dir=tmp_path)
+        output.ensure_dirs()
+        summary_desagregado = pd.DataFrame(
+            {
+                "sc_octroi_new_clus": [1, 2],
+                "new_efx_clus": [1, 2],
+                "oa_amt_h0": [1200.0, 1800.0],
+                "todu_30ever_h6": [12.0, 18.0],
+                "todu_amt_pile_h6": [120.0, 180.0],
+            }
+        )
+        monkeypatch.setattr(
+            optimization_module, "run_optimization_pipeline", lambda **kwargs: summary_desagregado.copy()
+        )
+        grid = optimization_module.CellGrid.from_summary(summary_desagregado, settings.variables)
+        monkeypatch.setattr(optimization_module, "trace_pareto_frontier", lambda **kwargs: (pd.DataFrame(), grid, []))
+        with pytest.raises(RuntimeError, match="no feasible solution"):
+            optimization_module.run_optimization_phase(
+                data_booked=pd.DataFrame(),
+                data_demand=pd.DataFrame(),
+                risk_inference={},
+                reg_todu_amt_pile="reg",
+                stress_factor=1.0,
+                tasa_fin=1.0,
+                settings=settings,
+                annual_coef=1.0,
+                output=output,
+            )
 
 
 class TestPipelineReportingWrappers:
@@ -900,3 +706,193 @@ efx_bins = [0.0, 1.0]
         assert reports["seg_a"] == segment_dir / "report.html"
         assert reports["consolidated"] == output_base / "consolidated_report.html"
         assert captured["rendered_paths"][-1] == (output_base / "consolidated_report.html", "consolidated_report.html")
+
+    def test_consolidated_report_excludes_failed_segments(self, monkeypatch, tmp_path):
+        # #61: a segment that FAILED this run must not contribute its previous
+        # run's artifacts to the consolidated HTML.
+        output_base = tmp_path / "output"
+        for seg in ("seg_ok", "seg_fail"):
+            data_dir = output_base / seg / "data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "risk_production_summary_table_base.csv").write_text(
+                "metric,value\nActual,1\n", encoding="utf-8"
+            )
+            (output_base / seg / "config_segment.toml").write_text(
+                """
+[preprocessing]
+keep_vars = [\"mis_date\"]
+indicators = [\"oa_amt\"]
+segment_filter = \"SEG\"
+date_ini_book_obs = \"2024-01-01\"
+date_fin_book_obs = \"2024-12-31\"
+variables = [\"var1\", \"var2\"]
+octroi_bins = [0.0, 1.0]
+efx_bins = [0.0, 1.0]
+""".strip(),
+                encoding="utf-8",
+            )
+        captured = {}
+
+        monkeypatch.setattr(
+            reporting_module,
+            "build_segment_report",
+            lambda output, settings, scenarios: SimpleNamespace(sections=[object()]),
+        )
+
+        def fake_build_consolidated_report(output_base, segments, supersegments):
+            captured["consolidated_segments"] = dict(segments)
+            return SimpleNamespace(sections=[object()])
+
+        monkeypatch.setattr(reporting_module, "build_consolidated_report", fake_build_consolidated_report)
+        monkeypatch.setattr(
+            reporting_module, "render_report", lambda context, output_path, template_name=None: Path(output_path)
+        )
+
+        reporting_module.generate_batch_reports(
+            output_base=str(output_base),
+            segments={"seg_ok": {"a": 1}, "seg_fail": {"a": 2}},
+            supersegments={},
+            segment_results={"seg_ok": True, "seg_fail": False},
+        )
+
+        assert "seg_ok" in captured["consolidated_segments"]
+        assert "seg_fail" not in captured["consolidated_segments"]
+
+    def test_consolidated_report_not_rewritten_when_every_segment_failed(self, monkeypatch, tmp_path):
+        # The supersegment/portfolio sections are built from whatever artifacts are on
+        # disk, so with an EMPTY successful-segment dict the report still renders — full
+        # of the previous run's numbers — and clobbers the last good file. A run where
+        # nothing succeeded must leave consolidated_report.html untouched.
+        output_base = tmp_path / "output"
+        output_base.mkdir(parents=True)
+        previous = output_base / "consolidated_report.html"
+        previous.write_text("<html>previous good run</html>", encoding="utf-8")
+
+        def fail_build(*args, **kwargs):
+            raise AssertionError("consolidated report must not be built when nothing succeeded")
+
+        def fail_render(*args, **kwargs):
+            raise AssertionError("consolidated report must not be rendered when nothing succeeded")
+
+        monkeypatch.setattr(reporting_module, "build_consolidated_report", fail_build)
+        monkeypatch.setattr(reporting_module, "render_report", fail_render)
+
+        reports = reporting_module.generate_batch_reports(
+            output_base=str(output_base),
+            segments={"seg_a": {}, "seg_b": {}},
+            supersegments={"shared": {}},
+            segment_results={"seg_a": False, "seg_b": False},
+        )
+
+        assert reports == {}
+        assert previous.read_text(encoding="utf-8") == "<html>previous good run</html>"
+
+
+class TestResimulationNoStaleData:
+    """#48: resimulation raises on missing artifacts (not silent return) and
+    purges scenarios it does not regenerate."""
+
+    def test_run_resimulation_raises_on_missing_artifacts(self, monkeypatch, tmp_path):
+        import src.pipeline.segment_runner as main_module
+
+        fake_settings = SimpleNamespace(segment_filter="seg_a")
+        monkeypatch.setattr(main_module, "load_and_validate_config", lambda p: (fake_settings, None, None, 1.0))
+        output = OutputPaths(base_dir=tmp_path)
+        output.ensure_dirs()  # dirs exist, but none of the required artifacts do
+
+        with pytest.raises(main_module.ResimulationError, match="requires a previous full run"):
+            main_module.run_resimulation("dummy.toml", [1.0], output=output)
+
+    def test_cleanup_stale_scenarios_removes_non_active_keeps_protected(self, tmp_path):
+        import src.pipeline.segment_runner as main_module
+
+        output = OutputPaths(base_dir=tmp_path)
+        output.ensure_dirs()
+        data_dir = Path(output.data_dir)
+        for name in ("base", "pessimistic", "optimistic", "target_1.50"):
+            (data_dir / f"risk_production_summary_table_{name}.csv").write_text("x", encoding="utf-8")
+            (data_dir / f"optimal_solution_{name}.csv").write_text("x", encoding="utf-8")
+            (data_dir / f"audit_{name}.csv").write_text("x", encoding="utf-8")
+        # An MR variant of base must NOT be mistaken for a distinct scenario.
+        (data_dir / "risk_production_summary_table_mr_base.csv").write_text("x", encoding="utf-8")
+
+        # Active = {"base"} (single-value resimulation), base also protected.
+        purged = main_module.cleanup_stale_scenarios(output, {"base"}, "seg_a", protect={"base"})
+
+        assert set(purged) == {"optimistic", "pessimistic", "target_1.50"}
+        # base kept (active + protected), MR marker untouched
+        assert (data_dir / "risk_production_summary_table_base.csv").exists()
+        assert (data_dir / "optimal_solution_base.csv").exists()
+        assert (data_dir / "audit_base.csv").exists()
+        assert (data_dir / "risk_production_summary_table_mr_base.csv").exists()
+        # stale scenarios fully removed (report CSV, solution, audit)
+        assert not (data_dir / "risk_production_summary_table_optimistic.csv").exists()
+        assert not (data_dir / "optimal_solution_pessimistic.csv").exists()
+        assert not (data_dir / "audit_target_1.50.csv").exists()
+
+    def test_cleanup_protect_saves_base_when_active_is_target_only(self, tmp_path):
+        # N-value resimulation writes target_X.XX names; "base" is NOT active but
+        # its desagregado grid is the optimization INPUT — protect must keep it.
+        import src.pipeline.segment_runner as main_module
+
+        output = OutputPaths(base_dir=tmp_path)
+        output.ensure_dirs()
+        data_dir = Path(output.data_dir)
+        for name in ("base", "target_1.20", "target_1.60"):
+            (data_dir / f"risk_production_summary_table_{name}.csv").write_text("x", encoding="utf-8")
+            (data_dir / f"data_summary_desagregado_{name}.csv").write_text("x", encoding="utf-8")
+
+        purged = main_module.cleanup_stale_scenarios(output, {"target_1.20", "target_1.60"}, "seg_a", protect={"base"})
+
+        assert purged == []  # nothing stale: base protected, targets active
+        assert (data_dir / "data_summary_desagregado_base.csv").exists()
+
+    def _write_config(self, path, modelling_ss=None):
+        lines = ["[preprocessing]", 'segment_filter = "seg_a"']
+        if modelling_ss is not None:
+            lines.append(f'modelling_supersegment = "{modelling_ss}"')
+        path.write_text("\n".join(lines), encoding="utf-8")
+
+    def test_resim_model_resolves_via_modelling_supersegment(self, tmp_path):
+        """#40: with the segment's own model absent, resolve THIS segment's
+        modelling supersegment's model — not a lexicographic glob over ALL
+        _supersegment_* dirs (which would pick 'zzz' over the correct 'total')."""
+        import src.pipeline.segment_runner as main_module
+
+        seg_dir = tmp_path / "seg_a"
+        output = OutputPaths(base_dir=seg_dir)
+        output.ensure_dirs()  # seg's own models/ exists but is empty
+        cfg = seg_dir / "config_segment.toml"
+        self._write_config(cfg, modelling_ss="total")
+        # Two supersegment models; 'zzz' sorts after 'total' lexicographically.
+        (tmp_path / "_supersegment_total" / "models" / "model_20260101_000000").mkdir(parents=True)
+        (tmp_path / "_supersegment_zzz" / "models" / "model_20260101_000000").mkdir(parents=True)
+
+        resolved = main_module._resolve_resimulation_model_path(output, str(cfg), "seg_a")
+        assert resolved is not None
+        assert "_supersegment_total" in resolved  # the modelling SS, not lexicographic 'zzz'
+
+    def test_resim_model_falls_back_loudly_without_modelling_ss(self, tmp_path):
+        """No modelling supersegment configured → last-resort glob still returns a
+        model (loud), so the run isn't blocked."""
+        import src.pipeline.segment_runner as main_module
+
+        seg_dir = tmp_path / "seg_a"
+        output = OutputPaths(base_dir=seg_dir)
+        output.ensure_dirs()
+        cfg = seg_dir / "config_segment.toml"
+        self._write_config(cfg, modelling_ss=None)
+        (tmp_path / "_supersegment_only" / "models" / "model_20260101_000000").mkdir(parents=True)
+
+        resolved = main_module._resolve_resimulation_model_path(output, str(cfg), "seg_a")
+        assert resolved is not None and "_supersegment_only" in resolved
+
+    def test_resim_model_none_when_absent(self, tmp_path):
+        import src.pipeline.segment_runner as main_module
+
+        seg_dir = tmp_path / "seg_a"
+        output = OutputPaths(base_dir=seg_dir)
+        output.ensure_dirs()
+        cfg = seg_dir / "config_segment.toml"
+        self._write_config(cfg, modelling_ss="total")  # no supersegment dirs exist
+        assert main_module._resolve_resimulation_model_path(output, str(cfg), "seg_a") is None

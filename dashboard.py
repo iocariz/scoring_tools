@@ -33,28 +33,31 @@ from dash.dependencies import MATCH
 from flask import abort, send_from_directory
 from loguru import logger
 
-from src.dashboard_data import (
+from src.core.utils import calculate_b2_ever_h6
+from src.report.dashboard_data import (
     SCENARIO_ORDER,
+    calculate_metrics_from_custom_cuts,
+    calculate_metrics_from_mask,
 )
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     get_available_segments as _shared_get_available_segments,
 )
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     get_data_dir as _shared_get_data_dir,
 )
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     get_images_dir as _shared_get_images_dir,
 )
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     get_scenarios as _shared_get_scenarios,
 )
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     parse_coefficients as _shared_parse_coefficients,
 )
-from src.dashboard_data import (
+from src.report.dashboard_data import (
     resolve_supersegment as _shared_resolve_supersegment,
 )
-from src.styles import (
+from src.report.styles import (
     COLOR_BAD,
     COLOR_GOOD,
     COLOR_NEUTRAL,
@@ -63,7 +66,6 @@ from src.styles import (
     COLOR_RISK,
     apply_plotly_style,
 )
-from src.utils import calculate_b2_ever_h6
 
 IFRAME_STYLE: dict[str, Any] = {"width": "100%", "height": "800px", "border": "none", "marginBottom": "20px"}
 
@@ -80,10 +82,9 @@ CURRENT_SEGMENT: str | None = None
 def get_data_dir(segment: str | None = None) -> Path:
     """Get the data directory for a segment.
 
-    Thin wrapper around :func:`src.dashboard_data.get_data_dir` bound to
+    Thin wrapper around :func:`src.report.dashboard_data.get_data_dir` bound to
     this module's ``OUTPUT_BASE`` (set at startup from CLI args). Logic
-    lives in ``src/dashboard_data.py`` so ``gradio_dashboard.py`` and
-    future dashboards share it — see todo #64.
+    lives in ``src/report/dashboard_data.py`` so other dashboards share it — see todo #64.
     """
     return _shared_get_data_dir(OUTPUT_BASE, segment)
 
@@ -117,7 +118,7 @@ def get_scenarios(segment: str | None = None) -> list[str]:
 
     Scenarios are named ``pessimistic`` / ``base`` / ``optimistic``, or
     numeric (legacy). Returned list is ordered per
-    :data:`src.dashboard_data.SCENARIO_ORDER`.
+    :data:`src.report.dashboard_data.SCENARIO_ORDER`.
     """
     return _shared_get_scenarios(OUTPUT_BASE, segment)
 
@@ -200,7 +201,7 @@ def file_exists_for_viz(viz_path: str, segment: str | None = None) -> bool:
 def _resolve_supersegment(segment: str | None) -> str | None:
     """Look up the supersegment name for *segment* (shared helper).
 
-    Wraps :func:`src.dashboard_data.resolve_supersegment` with
+    Wraps :func:`src.report.dashboard_data.resolve_supersegment` with
     ``OUTPUT_BASE`` as the secondary lookup root.
     """
     return _shared_resolve_supersegment(segment, output_base=OUTPUT_BASE)
@@ -252,16 +253,24 @@ def load_table(csv_path: Path) -> html.Div:
     try:
         df = pd.read_csv(csv_path)
 
-        # Format numeric columns for better display.
-        # Risk (%) is already in percentage form (1.5 means 1.5%).
-        # Production (%) is a raw ratio (0.95 means 95%).
+        # Drop unnamed / fully-empty columns (some writers leave trailing commas).
+        df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
+        df = df.dropna(axis=1, how="all")
+
+        # Format numeric columns for display. ALL "(%)" columns hold percentage
+        # points (the Actual row's Production (%) is literally 100.0), so they
+        # take a % suffix — never a `:%` format, which would multiply by 100 again.
         for col in df.select_dtypes(include=["float64"]).columns:
-            if "Risk" in col and "%" in col:
-                df[col] = df[col].apply(lambda x: f"{x:.2f}%" if pd.notna(x) else "")
-            elif "Production" in col and "%" in col:
-                df[col] = df[col].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
-            elif "Production" in col and "€" in col:
+            if "€" in col or col.startswith("production_ci"):
                 df[col] = df[col].apply(lambda x: f"€{x:,.0f}" if pd.notna(x) else "")
+            elif "%" in col:
+                df[col] = df[col].apply(lambda x: f"{x:.2f}%" if pd.notna(x) else "")
+            elif col.startswith(("todu_30ever", "todu_amt_pile")):
+                df[col] = df[col].apply(lambda x: f"{x:,.0f}" if pd.notna(x) else "")
+            elif col.startswith("risk_ci"):
+                df[col] = df[col].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+            else:
+                df[col] = df[col].apply(lambda x: f"{x:,.2f}" if pd.notna(x) else "")
 
         return dbc.Table.from_dataframe(df, striped=True, bordered=True, hover=True, size="sm", style=TABLE_STYLE)
     except Exception as e:
@@ -439,7 +448,7 @@ def create_comparison_charts(df_comp: pd.DataFrame) -> html.Div:
                 fig_production.add_annotation(
                     x=row["Scenario"],
                     y=y_pos,
-                    text=f"\u0394 {delta:+.1%}",
+                    text=f"\u0394 {delta:+.1f}pp",
                     showarrow=False,
                     yshift=15,
                     font=dict(size=10, color=color, weight="bold"),
@@ -452,18 +461,17 @@ def create_comparison_charts(df_comp: pd.DataFrame) -> html.Div:
 
     # Format display DataFrame
     display_df = df_comp.drop(columns=["Scenario_Order"], errors="ignore").copy()
+    # All values are percentage points (Production (%) reads 100.0 for the Actual
+    # portfolio) — use a % / pp suffix, never `:%` which multiplies by 100 again.
     for col in ["Main_Risk", "MR_Risk"]:
         if col in display_df.columns:
             display_df[col] = display_df[col].apply(lambda x: f"{x:.2f}%" if pd.notna(x) else "-")
     for col in ["Main_Prod_Pct", "MR_Prod_Pct"]:
         if col in display_df.columns:
-            display_df[col] = display_df[col].apply(lambda x: f"{x:.1%}" if pd.notna(x) else "-")
-    for col in ["Risk_Delta"]:
+            display_df[col] = display_df[col].apply(lambda x: f"{x:.1f}%" if pd.notna(x) else "-")
+    for col in ["Risk_Delta", "Prod_Delta"]:
         if col in display_df.columns:
             display_df[col] = display_df[col].apply(lambda x: f"{x:+.2f}pp" if pd.notna(x) else "-")
-    for col in ["Prod_Delta"]:
-        if col in display_df.columns:
-            display_df[col] = display_df[col].apply(lambda x: f"{x:+.1%}" if pd.notna(x) else "-")
 
     return html.Div(
         [
@@ -510,6 +518,348 @@ def create_empty_state() -> html.Div:
         ],
         color="info",
         className="mt-3",
+    )
+
+
+# --- "How We Got Here" tab (management story) ---
+# Mirrors the consolidated workbook's sheet 2: a plain-language derivation of the
+# headline numbers — step band, production bridge waterfall, efficient frontier with
+# the chosen operating point — scoped to the selected segment and scenario.
+
+_STORY_AMBER = "#F39C12"  # chosen-point marker (palette CVD-validated with the tokens above)
+
+
+def _load_story_data(scenario: str, segment: str | None = None) -> dict[str, Any]:
+    """Assemble everything the story tab needs; every read is best-effort."""
+    paths = get_scenario_paths(scenario, segment)
+    data_dir = get_data_dir(segment)
+    story: dict[str, Any] = {"rows": {}, "frontier": None, "chosen": None, "target": None, "n_cells": None}
+
+    try:
+        if paths["main_csv"].exists():
+            df = pd.read_csv(paths["main_csv"])
+            for metric in ["Actual", "Swap-in", "Swap-out", "Optimum selected"]:
+                r = df[df["Metric"] == metric]
+                if not r.empty:
+                    story["rows"][metric] = r.iloc[0]
+    except Exception as e:
+        logger.warning(f"Story tab: could not load main summary: {e}")
+
+    try:
+        if paths["mr_csv"].exists():
+            df_mr = pd.read_csv(paths["mr_csv"])
+            r = df_mr[df_mr["Metric"] == "Optimum selected"]
+            if not r.empty:
+                story["mr_risk"] = r.iloc[0].get("Risk (%)")
+    except Exception as e:
+        logger.warning(f"Story tab: could not load MR summary: {e}")
+
+    try:
+        if paths["summary_data"].exists():
+            story["n_cells"] = len(pd.read_csv(paths["summary_data"]))
+    except Exception as e:
+        logger.warning(f"Story tab: could not load cell summary: {e}")
+
+    for name in [f"efficient_frontier_{scenario}.csv", "efficient_frontier.csv"]:
+        fp = data_dir / name
+        if fp.exists():
+            try:
+                ef = pd.read_csv(fp).dropna(subset=["b2_ever_h6", "oa_amt_h0"])
+                if len(ef) >= 2:
+                    story["frontier"] = ef.sort_values("b2_ever_h6")
+                break
+            except Exception as e:
+                logger.warning(f"Story tab: could not load frontier from {fp}: {e}")
+
+    try:
+        if paths["cutoffs"].exists():
+            opt = pd.read_csv(paths["cutoffs"])
+            if not opt.empty and {"b2_ever_h6", "oa_amt_h0"}.issubset(opt.columns):
+                story["chosen"] = (float(opt.iloc[0]["b2_ever_h6"]), float(opt.iloc[0]["oa_amt_h0"]))
+    except Exception as e:
+        logger.warning(f"Story tab: could not load optimal solution: {e}")
+
+    try:
+        from src.core.config import PreprocessingSettings
+
+        config_candidates = []
+        if segment:
+            config_candidates.append(OUTPUT_BASE / segment / "config_segment.toml")
+        config_candidates.append(Path("config.toml"))
+        for config_path in config_candidates:
+            if config_path.exists():
+                story["target"] = float(PreprocessingSettings.from_toml(str(config_path)).optimum_risk)
+                break
+    except Exception as e:
+        logger.warning(f"Story tab: could not load risk target: {e}")
+
+    return story
+
+
+def _build_story_bridge_figure(rows: dict[str, Any]) -> go.Figure | None:
+    """Production bridge waterfall: today's portfolio → − swap-out → + swap-in → proposed."""
+    try:
+        actual = _coerce_float(rows["Actual"]["Production (€)"])
+        out = _coerce_float(rows["Swap-out"]["Production (€)"])
+        add = _coerce_float(rows["Swap-in"]["Production (€)"])
+        proposed = _coerce_float(rows["Optimum selected"]["Production (€)"])
+        risk_a = rows["Actual"].get("Risk (%)")
+        risk_p = rows["Optimum selected"].get("Risk (%)")
+    except (KeyError, TypeError):
+        return None
+
+    kept = actual - out
+
+    def _state(label: str, risk: Any) -> str:
+        return f"{label}<br>risk {risk:.2f}%" if pd.notna(risk) else label
+
+    cats = [
+        _state("Today's portfolio", risk_a),
+        "Stop lending here<br>(high-risk cells)",
+        "Newly approved<br>(safe cells)",
+        _state("Proposed portfolio", risk_p),
+    ]
+    bars = [
+        (cats[0], 0.0, actual, COLOR_PRIMARY, "Production booked under today's cutoffs"),
+        (cats[1], kept, out, COLOR_RISK, "Cells whose realized risk is too high — stop lending"),
+        (cats[2], kept, add, COLOR_PRODUCTION, "Safe cells we currently reject — newly approved"),
+        (cats[3], 0.0, proposed, COLOR_PRIMARY, "Production under the proposed cutoffs"),
+    ]
+    fig = go.Figure()
+    for cat, base, height, color, expl in bars:
+        fig.add_trace(
+            go.Bar(
+                x=[cat],
+                y=[height],
+                base=[base],
+                marker_color=color,
+                showlegend=False,
+                hovertemplate=f"{expl}<br>€%{{y:,.0f}}<extra></extra>",
+            )
+        )
+    for cat, base, height, sign in [
+        (cats[0], 0.0, actual, ""),
+        (cats[1], kept, out, "− "),
+        (cats[2], kept, add, "+ "),
+        (cats[3], 0.0, proposed, ""),
+    ]:
+        fig.add_annotation(
+            x=cat,
+            y=base + height,
+            text=f"<b>{sign}{_format_currency(height, compact=True)}</b>",
+            showarrow=False,
+            yshift=12,
+            font=dict(size=12, color=COLOR_PRIMARY),
+        )
+    fig.update_layout(bargap=0.35, yaxis_title="Production (€)")
+    fig.update_yaxes(range=[0, max(actual, kept + add, proposed) * 1.18])
+    apply_plotly_style(fig, title="From today's portfolio to the proposal", height=380)
+    return fig
+
+
+def _build_story_frontier_figure(
+    frontier: pd.DataFrame, chosen: tuple[float, float] | None, target: float | None
+) -> go.Figure:
+    """The efficient frontier with the risk budget and the chosen operating point."""
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=frontier["b2_ever_h6"],
+            y=frontier["oa_amt_h0"],
+            mode="lines+markers",
+            name="Efficient policies",
+            line=dict(color=COLOR_PRIMARY, width=2),
+            marker=dict(size=5, color=COLOR_PRIMARY),
+            hovertemplate="One complete cutoff policy<br>Risk %{x:.2f}%<br>Production €%{y:,.0f}<extra></extra>",
+        )
+    )
+    if target is not None and pd.notna(target):
+        fig.add_vline(
+            x=float(target),
+            line=dict(color=COLOR_NEUTRAL, dash="dash", width=2),
+            annotation_text=f"risk budget {float(target):.2g}%",
+            annotation_position="bottom right",
+        )
+    if chosen is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=[chosen[0]],
+                y=[chosen[1]],
+                mode="markers",
+                name="Chosen policy",
+                marker=dict(color=_STORY_AMBER, size=17, symbol="star", line=dict(color="white", width=1.5)),
+                hovertemplate=("Chosen policy<br>Risk %{x:.2f}%<br>Production €%{y:,.0f} (grid basis)<extra></extra>"),
+            )
+        )
+    fig.update_layout(
+        xaxis_title="Portfolio risk b2_ever_h6 (%)",
+        yaxis_title="Production (€)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        hovermode="closest",
+    )
+    apply_plotly_style(fig, title="Every viable cutoff policy — and the one we chose", height=380)
+    return fig
+
+
+def _story_step(number: int, title: str, description: str) -> html.Div:
+    return html.Div(
+        [
+            html.Div(
+                str(number),
+                className="text-white fw-bold text-center flex-shrink-0 me-3",
+                style={
+                    "backgroundColor": COLOR_PRIMARY,
+                    "width": "2.2rem",
+                    "height": "2.2rem",
+                    "lineHeight": "2.2rem",
+                    "borderRadius": "50%",
+                },
+            ),
+            html.Div(
+                [html.Div(title, className="fw-bold"), html.Div(description, className="text-muted small")],
+            ),
+        ],
+        className="d-flex align-items-start mb-3",
+    )
+
+
+def create_story_tab_content(scenario: str, segment: str | None = None) -> html.Div:
+    """Full "How We Got Here" tab: stat cards + six-step band + bridge + frontier."""
+    story = _load_story_data(scenario, segment)
+    rows = story["rows"]
+    if not rows:
+        return dbc.Alert(
+            [
+                html.H4("Story Not Available", className="alert-heading"),
+                html.P(f"No summary data found for scenario '{scenario}'. Run the pipeline first."),
+            ],
+            color="warning",
+        )
+
+    actual = rows.get("Actual")
+    optimum = rows.get("Optimum selected")
+    demand = _coerce_float(actual.get("Total Demand (€)")) if actual is not None else 0.0
+    actual_prod = _coerce_float(actual.get("Production (€)")) if actual is not None else 0.0
+    opt_prod = _coerce_float(optimum.get("Production (€)")) if optimum is not None else 0.0
+    opt_risk = optimum.get("Risk (%)") if optimum is not None else None
+    mr_risk = story.get("mr_risk")
+    target = story.get("target")
+    n_frontier = len(story["frontier"]) if story["frontier"] is not None else 0
+    chosen = story.get("chosen")
+
+    # Headline stat cards
+    prod_share = f"{opt_prod / actual_prod:.0%} of today's production" if actual_prod else ""
+    risk_sub = f"risk budget: {target:.2g}%" if target is not None else "risk budget: n/a"
+    if pd.notna(mr_risk) and pd.notna(opt_risk):
+        mr_val, mr_sub = f"{mr_risk:.2f}%", f"{mr_risk - opt_risk:+.2f}pp vs main period"
+    else:
+        mr_val, mr_sub = "n/a", "no MR data for this scenario"
+    cards = dbc.Row(
+        [
+            dbc.Col(
+                _build_cutoff_stat_card(
+                    "Proposed production", _format_currency(opt_prod, compact=True), prod_share, COLOR_PRODUCTION
+                ),
+                md=4,
+                className="mb-3",
+            ),
+            dbc.Col(
+                _build_cutoff_stat_card(
+                    "Proposed risk",
+                    f"{opt_risk:.2f}%" if pd.notna(opt_risk) else "n/a",
+                    risk_sub,
+                    COLOR_RISK,
+                ),
+                md=4,
+                className="mb-3",
+            ),
+            dbc.Col(
+                _build_cutoff_stat_card("Recent-cohort check (MR)", mr_val, mr_sub, COLOR_NEUTRAL),
+                md=4,
+                className="mb-3",
+            ),
+        ],
+        className="g-3",
+    )
+
+    n_cells_str = f"{story['n_cells']:,}" if story.get("n_cells") else "a grid of"
+    target_str = f"{target:.2g}%" if target is not None else "the segment's risk budget"
+    chosen_str = (
+        # optimal_solution is on the optimizer's grid basis; the KPI cards are reconciled to the
+        # loan-level audit and can sit a few percent away (audit 2026-11-27 A13).
+        f"{_format_currency(chosen[1], compact=True)} of production at {chosen[0]:.2f}% risk (optimizer's grid basis)"
+        if chosen
+        else "the starred point on the frontier"
+    )
+    steps = html.Div(
+        [
+            _story_step(
+                1,
+                "Start from every application",
+                f"All through-the-door demand for this segment — {_format_currency(demand, compact=True)} of "
+                "requested production — not just the loans we currently book.",
+            ),
+            _story_step(
+                2,
+                "Sort applications into score cells",
+                f"Each application lands on a grid by its risk scores: {n_cells_str} score cells, "
+                "each holding loans of similar quality.",
+            ),
+            _story_step(
+                3,
+                "Price the risk of every cell",
+                "Every cell gets an expected loss rate (b2_ever_h6): realized where history is deep, "
+                "model-smoothed where it is thin, and conservatively uplifted for profiles we currently "
+                "reject (reject inference).",
+            ),
+            _story_step(
+                4,
+                "Evaluate every sensible cutoff policy",
+                f"{n_frontier:,} efficient policies survive — monotone only (a better score is never "
+                "rejected while a worse one is accepted). Together they form the frontier on the right: "
+                "for each level of risk, the maximum attainable production.",
+            ),
+            _story_step(
+                5,
+                "Choose the point on the frontier",
+                f"The highest-production policy whose portfolio risk stays within {target_str}: "
+                f"{chosen_str}. The exact accepted cells are in the Cutoff Explorer tab.",
+            ),
+            _story_step(
+                6,
+                "Prove it holds up",
+                "The same cutoffs are re-checked on the newest cohort (MR Period tab) and backtested "
+                "out-of-time in the consolidated report — the recent-cohort risk is on the card above.",
+            ),
+        ],
+        className="p-3 border rounded bg-light mb-4",
+    )
+
+    charts: list[Any] = []
+    fig_bridge = _build_story_bridge_figure(rows)
+    if fig_bridge is not None:
+        charts.append(dbc.Col(dcc.Graph(figure=fig_bridge), md=6))
+    if story["frontier"] is not None:
+        charts.append(dbc.Col(dcc.Graph(figure=_build_story_frontier_figure(story["frontier"], chosen, target)), md=6))
+
+    segment_display = f" — {segment}" if segment else ""
+    return html.Div(
+        [
+            html.H4(f"How We Got Here{segment_display} ({scenario.capitalize()})", className="mb-1"),
+            html.P(
+                "From raw applications to the proposed cutoffs, in six steps — every number below is "
+                "this run's actual data.",
+                className="text-muted",
+            ),
+            cards,
+            dbc.Row(
+                [
+                    dbc.Col(steps, md=4),
+                    dbc.Col(dbc.Row(charts, className="g-3") if charts else html.Div(), md=8),
+                ],
+                className="g-3",
+            ),
+        ]
     )
 
 
@@ -578,15 +928,16 @@ def create_kpi_row(main_csv_path: Path, mr_csv_path: Path, comparison_label: str
     except Exception as e:
         logger.warning(f"Error loading KPI data: {e}")
 
-    # Build cards — risk is already in % form (1.5 = 1.5%), production is ratio (0.95 = 95%)
+    # Build cards — Risk (%) and Production (%) are both percentage points
+    # (the Actual row's Production (%) is 100.0), so format with a % suffix.
     risk_val = f"{main_risk:.2f}%" if main_risk is not None else "N/A"
     risk_delta = (
         f"{main_risk - mr_risk:+.2f}pp {comparison_label}" if main_risk is not None and mr_risk is not None else ""
     )
 
-    prod_pct_val = f"{main_prod_pct:.1%}" if main_prod_pct is not None else "N/A"
+    prod_pct_val = f"{main_prod_pct:.1f}%" if main_prod_pct is not None else "N/A"
     prod_pct_delta = (
-        f"{main_prod_pct - mr_prod_pct:+.1%} {comparison_label}"
+        f"{main_prod_pct - mr_prod_pct:+.1f}pp {comparison_label}"
         if main_prod_pct is not None and mr_prod_pct is not None
         else ""
     )
@@ -1059,7 +1410,7 @@ def load_cutoff_data(
                   inv_vars, multiplier, cell_ci, optimal_mask)
         optimal_mask is a decoded acceptance mask list for N>2, or None for 2-var.
     """
-    from src.config import PreprocessingSettings
+    from src.core.config import PreprocessingSettings
 
     # Extract variables, inv_vars and multiplier from configuration, preferring the segment's own config.
     # inv_vars is populated at runtime by preprocessing (_infer_monotonicity) and is never
@@ -1137,7 +1488,7 @@ def load_cutoff_data(
         and not optimal_solution.empty
         and "acceptance_mask" in optimal_solution.columns
     ):
-        from src.optimization_utils import decode_mask
+        from src.optimize.optimization_utils import decode_mask
 
         mask_str = str(optimal_solution["acceptance_mask"].iloc[0])
         optimal_mask = decode_mask(mask_str).tolist()
@@ -1416,7 +1767,7 @@ def _build_nd_acceptance_table_rows(
     pinned_cells: dict[str, int] | None,
     multiplier: float,
 ) -> list[dict[str, Any]]:
-    from src.optimization_utils import CellGrid
+    from src.optimize.optimization_utils import CellGrid
 
     grid = CellGrid.from_summary(summary_data, variables)
     pins = pinned_cells or {}
@@ -1517,6 +1868,54 @@ def _format_nd_prefix_label(prefix_values: tuple[Any, ...], prefix_vars: list[st
     )
 
 
+# Three-state acceptance colorscale: 0 = reject (red), 0.5 = unobserved (grey),
+# 1 = accept (green) — a cell with no records in the cohort is neither accepted
+# nor rejected, and rendering it red fragmented the staircase visual.
+_GRID_COLORSCALE = [
+    [0.0, "#ffcccc"],
+    [1 / 3, "#ffcccc"],
+    [1 / 3, "#e9ecef"],
+    [2 / 3, "#e9ecef"],
+    [2 / 3, "#ccffcc"],
+    [1.0, "#ccffcc"],
+]
+
+
+def _frontier_shapes(acc: np.ndarray, color: str = "#1B2A4A") -> list[dict[str, Any]]:
+    """Line shapes tracing the accept/reject staircase over a 2D acceptance array.
+
+    ``acc``: 1 accept / 0 reject / NaN unobserved, in display row/column order.
+    Grey (unobserved) cells are imputed to a side from the monotone structure —
+    the same rule as the consolidated workbook's cutoff grids — so the frontier
+    stays a CONTINUOUS staircase instead of fragmenting around them. An edge is
+    drawn wherever an accept-side cell faces a non-accept-side neighbour (or the
+    grid border). Coordinates are category indices, valid on categorical axes.
+    """
+    from src.report.consolidation import _impute_monotone_accept
+
+    bnd = _impute_monotone_accept(np.asarray(acc, dtype=float))
+    nr, nc = bnd.shape
+
+    def is_acc(r: int, c: int) -> bool:
+        return 0 <= r < nr and 0 <= c < nc and bnd[r, c] == 1
+
+    line = dict(color=color, width=3)
+    shapes: list[dict[str, Any]] = []
+    for r in range(nr):
+        for c in range(nc):
+            if not is_acc(r, c):
+                continue
+            if not is_acc(r - 1, c):
+                shapes.append(dict(type="line", x0=c - 0.5, x1=c + 0.5, y0=r - 0.5, y1=r - 0.5, line=line))
+            if not is_acc(r + 1, c):
+                shapes.append(dict(type="line", x0=c - 0.5, x1=c + 0.5, y0=r + 0.5, y1=r + 0.5, line=line))
+            if not is_acc(r, c - 1):
+                shapes.append(dict(type="line", x0=c - 0.5, x1=c - 0.5, y0=r - 0.5, y1=r + 0.5, line=line))
+            if not is_acc(r, c + 1):
+                shapes.append(dict(type="line", x0=c + 0.5, x1=c + 0.5, y0=r - 0.5, y1=r + 0.5, line=line))
+    return shapes
+
+
 def _build_nd_slice_grid_figure(
     summary_data: pd.DataFrame,
     variables: list[str],
@@ -1530,7 +1929,7 @@ def _build_nd_slice_grid_figure(
 ) -> go.Figure:
     """Build a 2D heatmap slice for any N>=3, fixing *fixed_vars* and using
     *grid_x_var* / *grid_y_var* as the two displayed axes."""
-    from src.optimization_utils import CellGrid
+    from src.optimize.optimization_utils import CellGrid
 
     if len(variables) < 3:
         return go.Figure()
@@ -1560,8 +1959,10 @@ def _build_nd_slice_grid_figure(
     pinned_reject_y: list[str] = []
     pinned_reject_keys: list[str] = []
 
+    acc_rows: list[list[float]] = []  # 1/0/NaN acceptance for frontier tracing (NaN = unobserved)
     for y_value, y_label in zip(y_values, y_labels, strict=False):
-        row_values: list[int] = []
+        row_values: list[float] = []
+        row_acc: list[float] = []
         row_customdata: list[list[Any]] = []
         for x_value, x_label in zip(x_values, x_labels, strict=False):
             # Build full combo tuple in variable order
@@ -1570,11 +1971,13 @@ def _build_nd_slice_grid_figure(
             )
             idx = grid.cell_index.get(combo)
             if idx is None:
-                row_values.append(0)
+                row_values.append(0.5)
+                row_acc.append(np.nan)
                 row_customdata.append(["?", "N/A", "N/A", "N/A", "N/A", 0, 0, 0])
                 continue
             cell_key = ",".join(str(int(value)) for value in combo)
             cell_row = grid.cell_data.iloc[idx]
+            cell_observed = bool(grid.observed[idx]) if len(grid.observed) > idx else True
             booked_prod = _coerce_float(cell_row.get("oa_amt_h0_boo"))
             rep_prod = _coerce_float(cell_row.get("oa_amt_h0_rep"))
             risk_num = _coerce_float(cell_row.get("todu_30ever_h6_boo"))
@@ -1591,11 +1994,14 @@ def _build_nd_slice_grid_figure(
             decision_delta = "Changed" if current_state != reference_state else "Reference"
             pin_state = _format_pin_state(pins.get(cell_key))
 
-            row_values.append(int(current_mask_arr[idx]))
+            # Unobserved (phantom) cells render grey — no records in the cohort, so
+            # neither accepted nor rejected — and stay out of the frontier tracing.
+            row_values.append(float(current_mask_arr[idx]) if cell_observed else 0.5)
+            row_acc.append(float(current_mask_arr[idx]) if cell_observed else np.nan)
             row_customdata.append(
                 [
                     cell_key,
-                    current_state,
+                    current_state if cell_observed else f"{current_state} (no records)",
                     reference_state,
                     decision_delta,
                     pin_state,
@@ -1619,6 +2025,7 @@ def _build_nd_slice_grid_figure(
                 pinned_reject_keys.append(cell_key)
 
         z_values.append(row_values)
+        acc_rows.append(row_acc)
         customdata.append(row_customdata)
 
     hover_fixed = f"<br>{fixed_label}" if fixed_label else ""
@@ -1629,7 +2036,7 @@ def _build_nd_slice_grid_figure(
             y=y_labels,
             zmin=0,
             zmax=1,
-            colorscale=[[0, "#ffcccc"], [1, "#ccffcc"]],
+            colorscale=_GRID_COLORSCALE,
             showscale=False,
             xgap=1,
             ygap=1,
@@ -1690,6 +2097,7 @@ def _build_nd_slice_grid_figure(
         margin=dict(l=45, r=10, t=10, b=40),
         clickmode="event+select",
         showlegend=False,
+        shapes=_frontier_shapes(np.array(acc_rows)),
     )
     apply_plotly_style(fig, height=250)
     return fig
@@ -1707,7 +2115,7 @@ def _build_nd_slice_grid_panel(
     grid axes and iterates over all unique combinations of variables[2:]."""
     from itertools import product as iterproduct
 
-    from src.optimization_utils import CellGrid
+    from src.optimize.optimization_utils import CellGrid
 
     if len(variables) < 3:
         return []
@@ -1801,122 +2209,6 @@ def _build_nd_slice_grid_panel(
             )
         )
     return children
-
-
-def calculate_metrics_from_custom_cuts(
-    data: pd.DataFrame,
-    cut_map: dict,
-    var0_col: str,
-    var1_col: str,
-    inv_vars: list[str] | None = None,
-    multiplier: float = 7.0,
-) -> dict[str, Any]:
-    """
-    Calculate metrics for custom cutoff configuration.
-
-    Args:
-        data: Summary data DataFrame
-        cut_map: Dictionary mapping var0 bins to var1 cutoff values
-        var0_col: First variable column name
-        var1_col: Second variable column name
-        inv_vars: List of variables with inverted risk ordering
-        multiplier: Risk multiplier (default 7.0)
-
-    Returns:
-        Dictionary with calculated metrics
-    """
-    if inv_vars is None:
-        inv_vars = []
-
-    df = data.copy()
-
-    # Normalize cut_map keys to float to match data column types
-    cut_map_norm = {float(k): v for k, v in cut_map.items()}
-
-    # Apply cuts
-    df["cut_limit"] = df[var0_col].astype(float).map(cut_map_norm)
-
-    # Respect the optimization direction (RMSE/error is typically an inv_var where higher score = lower risk)
-    if var1_col in inv_vars:
-        df["passes_cut"] = df[var1_col] >= df["cut_limit"]
-    else:
-        df["passes_cut"] = df[var1_col] <= df["cut_limit"]
-
-    def calc_metrics(subset, suffix):
-        prod_col = f"oa_amt_h0{suffix}"
-        risk_num_col = f"todu_30ever_h6{suffix}"
-        risk_den_col = f"todu_amt_pile_h6{suffix}"
-
-        if prod_col not in subset.columns:
-            return 0, 0, 0, 0
-
-        prod = subset[prod_col].sum()
-        risk_num = subset[risk_num_col].sum() if risk_num_col in subset.columns else 0
-        risk_den = subset[risk_den_col].sum() if risk_den_col in subset.columns else 0
-        b2_ever = (risk_num / risk_den * multiplier) if risk_den > 0 else 0.0
-        return prod, b2_ever, risk_num, risk_den
-
-    # Actual (All Booked)
-    actual_prod, actual_risk, actual_rn, actual_rd = calc_metrics(df, "_boo")
-
-    # Swap-in (Repesca that passes)
-    swap_in_df = df[df["passes_cut"]]
-    si_prod, si_risk, si_rn, si_rd = calc_metrics(swap_in_df, "_rep")
-
-    # Swap-out (Booked that fails)
-    swap_out_df = df[~df["passes_cut"]]
-    so_prod, so_risk, so_rn, so_rd = calc_metrics(swap_out_df, "_boo")
-
-    # Optimum
-    opt_prod = (actual_prod - so_prod) + si_prod
-    opt_rn = (actual_rn - so_rn) + si_rn
-    opt_rd = (actual_rd - so_rd) + si_rd
-    opt_risk = (opt_rn / opt_rd * multiplier) if opt_rd > 0 else 0.0
-
-    return {
-        "actual_prod": actual_prod,
-        "actual_risk": actual_risk,
-        "swap_in_prod": si_prod,
-        "swap_in_risk": si_risk,
-        "swap_out_prod": so_prod,
-        "swap_out_risk": so_risk,
-        "opt_prod": opt_prod,
-        "opt_risk": opt_risk,
-        "opt_prod_pct": opt_prod / actual_prod if actual_prod > 0 else 0,
-    }
-
-
-def calculate_metrics_from_mask(
-    data: pd.DataFrame,
-    mask: list[int] | np.ndarray,
-    variables: list[str],
-    multiplier: float = 7.0,
-) -> dict[str, Any]:
-    """Calculate metrics from an N-dimensional acceptance mask.
-
-    Thin wrapper around CellGrid + evaluate_solution, returning the same dict
-    shape as calculate_metrics_from_custom_cuts().
-    """
-    from src.optimization_utils import CellGrid, evaluate_solution
-
-    mask_arr = np.asarray(mask, dtype=int)
-    grid = CellGrid.from_summary(data, variables)
-    kpis = evaluate_solution(mask_arr, grid, ["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"], multiplier)
-
-    actual_prod = kpis.get("oa_amt_h0_boo", 0.0) + kpis.get("oa_amt_h0_cut", 0.0)
-    opt_prod = kpis.get("oa_amt_h0", 0.0)
-
-    return {
-        "actual_prod": actual_prod,
-        "actual_risk": kpis.get("b2_ever_h6_boo", 0.0),
-        "swap_in_prod": kpis.get("oa_amt_h0_rep", 0.0),
-        "swap_in_risk": kpis.get("b2_ever_h6_rep", 0.0),
-        "swap_out_prod": kpis.get("oa_amt_h0_cut", 0.0),
-        "swap_out_risk": kpis.get("b2_ever_h6_cut", 0.0),
-        "opt_prod": opt_prod,
-        "opt_risk": kpis.get("b2_ever_h6", 0.0),
-        "opt_prod_pct": opt_prod / actual_prod if actual_prod > 0 else 0,
-    }
 
 
 def create_cutoff_explorer_layout(scenario: str, segment: str | None = None) -> html.Div:
@@ -2124,7 +2416,7 @@ def create_cutoff_explorer_layout(scenario: str, segment: str | None = None) -> 
     # 1D and N>2 path: acceptance DataTable + mask store
     # ------------------------------------------------------------------
     else:
-        from src.optimization_utils import CellGrid
+        from src.optimize.optimization_utils import CellGrid
 
         grid = CellGrid.from_summary(summary_data, variables)
 
@@ -2798,6 +3090,7 @@ def create_layout():
             # Tabs
             dbc.Tabs(
                 [
+                    dbc.Tab(label="How We Got Here", tab_id="tab-story", disabled=not has_data),
                     dbc.Tab(label="Scenario Comparison", tab_id="tab-comp"),
                     dbc.Tab(label="Main Period", tab_id="tab-main", disabled=not has_data),
                     dbc.Tab(label="MR Period (Recent)", tab_id="tab-mr", disabled=not has_data),
@@ -2809,7 +3102,7 @@ def create_layout():
                     dbc.Tab(label="Model Details", tab_id="tab-model", disabled=not has_data),
                 ],
                 id="tabs",
-                active_tab="tab-comp",
+                active_tab="tab-story" if has_data else "tab-comp",
                 className="mb-3",
             ),
             # Content area with loading spinner
@@ -2854,6 +3147,7 @@ def update_scenarios_on_segment_change(segment: str | None):
 
     # Rebuild tabs with correct disabled state
     tabs = [
+        dbc.Tab(label="How We Got Here", tab_id="tab-story", disabled=not has_data),
         dbc.Tab(label="Scenario Comparison", tab_id="tab-comp"),
         dbc.Tab(label="Main Period", tab_id="tab-main", disabled=not has_data),
         dbc.Tab(label="MR Period (Recent)", tab_id="tab-mr", disabled=not has_data),
@@ -2892,6 +3186,9 @@ def render_content(active_tab: str, scenario: str | None, segment: str | None) -
     # Other tabs require a scenario
     if not scenario:
         return create_empty_state()
+
+    if active_tab == "tab-story":
+        return create_story_tab_content(scenario, segment)
 
     paths = get_scenario_paths(scenario, segment)
     scenario_display = scenario.capitalize()
@@ -3103,7 +3400,7 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
         )
 
         # Heatmap / acceptance strip
-        from src.optimization_utils import CellGrid
+        from src.optimize.optimization_utils import CellGrid
 
         grid = CellGrid.from_summary(summary_data, variables)
         mask_arr = np.asarray(current_mask, dtype=int)
@@ -3153,7 +3450,7 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
             # Marginal impact: simple bar chart per bin
             fig_marginal = go.Figure()
             try:
-                from src.sensitivity import compute_cell_marginal_impact
+                from src.analysis.sensitivity import compute_cell_marginal_impact
 
                 marginal_df = compute_cell_marginal_impact(
                     grid, mask_arr, ["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"], multiplier
@@ -3198,14 +3495,17 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
         pinned_accept_x, pinned_accept_y, pinned_accept_keys = [], [], []
         pinned_reject_x, pinned_reject_y, pinned_reject_keys = [], [], []
 
+        acc_rows = []  # 1/0/NaN acceptance for frontier tracing (NaN = unobserved)
         for prefix_combo, prefix_label in zip(prefix_combos, prefix_labels, strict=False):
             row_values = []
+            row_acc = []
             row_customdata = []
             for last_value, last_label in zip(last_values, last_labels, strict=False):
                 combo = prefix_combo + (last_value,)
                 idx = grid.cell_index[combo]
                 cell_key = ",".join(str(int(value)) for value in combo)
                 cell_row = grid.cell_data.iloc[idx]
+                cell_observed = bool(grid.observed[idx]) if len(grid.observed) > idx else True
                 booked_prod = _coerce_float(cell_row.get("oa_amt_h0_boo"))
                 rep_prod = _coerce_float(cell_row.get("oa_amt_h0_rep"))
                 risk_num = _coerce_float(cell_row.get("todu_30ever_h6_boo"))
@@ -3225,11 +3525,14 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
                     f"{var}: {_format_bin_label(value)}" for var, value in zip(variables, combo, strict=False)
                 )
 
-                row_values.append(int(mask_arr[idx]))
+                # Unobserved (phantom) cells render grey — no records in the cohort, so
+                # neither accepted nor rejected — and stay out of the frontier tracing.
+                row_values.append(float(mask_arr[idx]) if cell_observed else 0.5)
+                row_acc.append(float(mask_arr[idx]) if cell_observed else np.nan)
                 row_customdata.append(
                     [
                         combo_label,
-                        current_state,
+                        current_state if cell_observed else f"{current_state} (no records)",
                         reference_state,
                         decision_delta,
                         pin_state,
@@ -3254,6 +3557,7 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
                     pinned_reject_keys.append(cell_key)
 
             z_values.append(row_values)
+            acc_rows.append(row_acc)
             hover_customdata.append(row_customdata)
 
         fig_heatmap = go.Figure(
@@ -3263,7 +3567,7 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
                 y=prefix_labels,
                 zmin=0,
                 zmax=1,
-                colorscale=[[0, "#ffcccc"], [1, "#ccffcc"]],
+                colorscale=_GRID_COLORSCALE,
                 showscale=False,
                 xgap=1,
                 ygap=1,
@@ -3325,13 +3629,14 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
             margin=dict(l=80, r=20, t=30, b=60),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
             clickmode="event+select",
+            shapes=_frontier_shapes(np.array(acc_rows)),
         )
         apply_plotly_style(fig_heatmap, height=min(900, max(380, len(prefix_labels) * 28)))
 
         # Marginal impact: horizontal bar chart sorted by magnitude
         fig_marginal = go.Figure()
         try:
-            from src.sensitivity import compute_cell_marginal_impact
+            from src.analysis.sensitivity import compute_cell_marginal_impact
 
             marginal_df = compute_cell_marginal_impact(
                 grid, mask_arr, ["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"], multiplier
@@ -3368,7 +3673,7 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
         try:
             from plotly.subplots import make_subplots
 
-            from src.sensitivity import compute_cell_marginal_impact as _compute_marginal
+            from src.analysis.sensitivity import compute_cell_marginal_impact as _compute_marginal
 
             marginal_df = _compute_marginal(
                 grid, mask_arr, ["todu_30ever_h6", "todu_amt_pile_h6", "oa_amt_h0"], multiplier
@@ -3577,8 +3882,8 @@ def update_cutoff_analysis(slider_values, store_data, show_uncertainty, pinned_c
     # Marginal impact heatmap (analytical O(N))
     fig_marginal = go.Figure()
     try:
-        from src.optimization_utils import CellGrid
-        from src.sensitivity import compute_cell_marginal_impact
+        from src.analysis.sensitivity import compute_cell_marginal_impact
+        from src.optimize.optimization_utils import CellGrid
 
         grid = CellGrid.from_summary(summary_data, [var0_col, var1_col])
 
@@ -3763,7 +4068,7 @@ def toggle_nd_slice_grid_cell(click_data_list, store_data, current_mask, pinned_
     if not paths["summary_data"].exists():
         return dash.no_update, dash.no_update
 
-    from src.optimization_utils import CellGrid
+    from src.optimize.optimization_utils import CellGrid
 
     summary_data = pd.read_csv(paths["summary_data"])
     grid = CellGrid.from_summary(summary_data, variables)
@@ -3882,7 +4187,7 @@ def update_cutoffs_from_buttons(reset_clicks, apply_clicks, store_data, risk_val
             closest_solution = min(pareto_solutions, key=lambda s: abs(s.get("b2_ever_h6", 0) - risk_value))
             mask_str = closest_solution.get("acceptance_mask")
             if mask_str:
-                from src.optimization_utils import decode_mask
+                from src.optimize.optimization_utils import decode_mask
 
                 return current_values, decode_mask(str(mask_str)).tolist()
             return current_values, dash.no_update
@@ -4040,7 +4345,7 @@ def handle_cell_pin(click_data, pin_mode, pinned_cells, store_data, current_mask
         if not base_mask:
             return dash.no_update, dash.no_update
 
-        from src.optimization_utils import CellGrid
+        from src.optimize.optimization_utils import CellGrid
 
         scenario = store_data["scenario"]
         segment = store_data.get("segment")
@@ -4094,7 +4399,7 @@ def reoptimize_with_pins(n_clicks, store_data, pinned_cells, risk_value, current
         )
 
     try:
-        from src.optimization_utils import CellGrid, mask_to_cutoffs, solve_with_fixed_cells
+        from src.optimize.optimization_utils import CellGrid, mask_to_cutoffs, solve_with_fixed_cells
 
         scenario = store_data["scenario"]
         segment = store_data.get("segment")
@@ -4250,7 +4555,7 @@ def handle_nd_cell_pin(active_cell, table_rows, pin_mode, pinned_cells, store_da
     if not base_mask:
         return dash.no_update, dash.no_update
 
-    from src.optimization_utils import CellGrid
+    from src.optimize.optimization_utils import CellGrid
 
     scenario = store_data["scenario"]
     segment = store_data.get("segment")
@@ -4428,7 +4733,7 @@ if __name__ == "__main__":
 
     # Auth policy (todo #50): non-localhost binds require env credentials;
     # loopback binds allow optional Basic Auth if credentials are set.
-    from src.web_auth import DashboardAuthError, enforce_bind_auth_policy, install_basic_auth
+    from src.report.web_auth import DashboardAuthError, enforce_bind_auth_policy, install_basic_auth
 
     try:
         creds = enforce_bind_auth_policy(args.host)

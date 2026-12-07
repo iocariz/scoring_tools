@@ -2,8 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config import PreprocessingSettings
-from src.data_quality import (
+from src.core.config import PreprocessingSettings
+from src.data.data_quality import (
     CheckResult,
     CheckStatus,
     DataQualityReport,
@@ -216,6 +216,20 @@ class TestCheckSegmentExists:
         result = check_segment_exists(df, "A")
         assert result.status == CheckStatus.SKIPPED
 
+    def test_fullmatch_rejects_prefix_extended_segment(self):
+        # Only prefix-EXTENDED values present (no exact match). str.match (start-anchored) would
+        # absorb them (PASS); str.fullmatch requires the whole string → 0 match → FAILED (#39).
+        df = pd.DataFrame({"segment_cut_off": ["premium_plus", "premium_extra"]})
+        result = check_segment_exists(df, "premium|precon")
+        assert result.status == CheckStatus.FAILED
+
+    def test_fullmatch_matches_exact_or_pattern(self):
+        # Exact values under the OR pattern still match (no-op on real, exactly-named segments).
+        df = pd.DataFrame({"segment_cut_off": ["premium", "precon", "premium_plus", "no_premium"]})
+        result = check_segment_exists(df, "premium|precon")
+        assert result.status == CheckStatus.PASSED
+        assert "Found 2 rows" in result.message  # premium + precon only; the other two excluded
+
 
 # =============================================================================
 # check_segment_size Tests
@@ -316,6 +330,28 @@ class TestCheckNumericOutliers:
     def test_zero_std_column(self):
         df = pd.DataFrame({"a": [5, 5, 5, 5, 5]})
         result = check_numeric_outliers(df, ["a"])
+        assert result.status == CheckStatus.PASSED
+
+    def test_mad_zero_fallback_uses_mean_ad_consistency_constant(self):
+        # >50% of values identical → MAD == 0, so the check falls back to the MEAN absolute
+        # deviation. 90 values at the mode (0) + 10 at 100 give median=0, MAD=0, mean_ad=10, so
+        # each outlier's modified z is `consistency * 100 / 10` (independent of the outlier
+        # magnitude — mean_ad scales with it). With the CORRECT mean-AD constant (0.7979) that is
+        # 7.979 (> 7.0 → flagged, 10% > max_outlier_pct → WARNING); with the old MAD constant
+        # (0.6745) it is 6.745 (< 7.0 → missed → PASS). z_threshold=7.0 straddles the two, so this
+        # fails on the pre-fix code and asserts the corrected, more-conservative behavior.
+        df = pd.DataFrame({"a": [0.0] * 90 + [100.0] * 10})
+        result = check_numeric_outliers(df, ["a"], z_threshold=7.0, max_outlier_pct=0.05)
+        assert result.status == CheckStatus.WARNING
+        assert "a" in result.details
+
+    def test_mad_zero_fallback_constant_is_not_overscaled(self):
+        # Same MAD-zero fixture (z of each outlier == consistency * 10). A threshold just above the
+        # corrected z (7.979 < 8.0) must PASS — the fix rescales to σ via √(2/π)≈0.7979, it does NOT
+        # simply inflate every deviation. Together with the test above this brackets the effective
+        # constant to [0.70, 0.80), i.e. the mean-AD value, excluding the old 0.6745 MAD constant.
+        df = pd.DataFrame({"a": [0.0] * 90 + [100.0] * 10})
+        result = check_numeric_outliers(df, ["a"], z_threshold=8.0, max_outlier_pct=0.05)
         assert result.status == CheckStatus.PASSED
 
 
@@ -569,3 +605,52 @@ class TestValidateDataOrFail:
         settings = _make_settings(keep_vars=["oa_amt"], indicators=["oa_amt"])
         report = validate_data_or_fail(df, settings)
         assert report.is_valid
+
+
+class TestConfigurableMinimumBookedRatio:
+    """New-customer segments book under 1% of demand by nature (0.9% and 0.7% on the 2026-12
+    extract). The 1% minimum was hard-coded and failure-tier, so the only way to run them was to
+    skip every data-quality check."""
+
+    @staticmethod
+    def _demand(n_booked: int, n_total: int) -> pd.DataFrame:
+        return pd.DataFrame({"status_name": ["booked"] * n_booked + ["rejected"] * (n_total - n_booked)})
+
+    def test_default_minimum_still_fails_below_one_percent(self):
+        from src.data.data_quality import check_booked_ratio
+
+        result = check_booked_ratio(self._demand(9, 1000))
+        assert result.status.value == "failed"
+        assert "minimum: 1.0%" in result.message
+
+    def test_lower_minimum_turns_the_failure_into_a_warning(self):
+        """Still below the 5% warning level: the analyst sees it and needs --allow-dq-warnings."""
+        from src.data.data_quality import check_booked_ratio
+
+        result = check_booked_ratio(self._demand(9, 1000), min_ratio_fail=0.005)
+        assert result.status.value == "warning"
+
+    def test_still_fails_below_the_configured_minimum(self):
+        from src.data.data_quality import check_booked_ratio
+
+        result = check_booked_ratio(self._demand(4, 1000), min_ratio_fail=0.005)
+        assert result.status.value == "failed"
+        assert "minimum: 0.5%" in result.message
+
+    def test_setting_default_bounds_and_wiring(self):
+        import inspect
+
+        import pytest
+        from pydantic import ValidationError
+
+        from src.core.config import PreprocessingSettings
+        from src.data import data_quality
+        from src.pipeline.segment_runner import _RESIM_ALLOWED_CHANGES
+
+        assert PreprocessingSettings.model_fields["dq_min_booked_ratio"].default == 0.01
+        for bad in (-0.1, 1.5):
+            # match: without it the error for the other, missing required fields would pass the test
+            with pytest.raises(ValidationError, match="dq_min_booked_ratio"):
+                PreprocessingSettings.model_validate({"dq_min_booked_ratio": bad})
+        assert "min_ratio_fail=settings.dq_min_booked_ratio" in inspect.getsource(data_quality.run_data_quality_checks)
+        assert "dq_min_booked_ratio" in _RESIM_ALLOWED_CHANGES  # resimulation runs no DQ
