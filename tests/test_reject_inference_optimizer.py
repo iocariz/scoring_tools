@@ -7,10 +7,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config import PreprocessingSettings
-from src.reject_inference_optimizer import (
+from src.core.config import PreprocessingSettings
+from src.optimize.reject_inference_optimizer import (
     OptimizerInputs,
     _compute_calibration_error,
+    _make_early_stopping_callback,
     _select_best,
     evaluate_ri_params,
     run_reject_inference_optimization,
@@ -377,6 +378,41 @@ class TestCalibrationRobustness:
         assert np.isfinite(err_low) and np.isfinite(err_high)
         assert err_low != pytest.approx(err_high)
 
+    def test_calibration_floor_matches_runtime_uplift_floor(self):
+        """#58: the optimizer's acceptance-rate floor must match the runtime power
+        method's (0.01), not the old 0.05. A well-observed bin at 0.02 acceptance
+        (in the (0.01, 0.05) gap) must calibrate against 0.02, not a floored 0.05 —
+        so its error differs from an otherwise-identical bin at 0.05. The old
+        floor clamped BOTH to 0.05, making the two indistinguishable."""
+        merged = pd.DataFrame(
+            {
+                "var0": [1],
+                "var1": [1],
+                "todu_30ever_h6_boo": [2.0],
+                "todu_amt_pile_h6_boo": [100.0],
+                "todu_30ever_h6": [2.0],
+                "todu_amt_pile_h6": [100.0],
+            }
+        )
+
+        def err_at(rate: float) -> float:
+            # No count columns → full confidence → effective rate = the observed rate.
+            acc = pd.DataFrame({"var0": [1], "var1": [1], "acceptance_rate": [rate]})
+            return _compute_calibration_error(merged, acc, ["var0", "var1"], multiplier=7.0, calibration_gamma=1.0)
+
+        # Deep-reject bin (0.02) calibrates differently from a 0.05 bin; under the
+        # old 0.05 floor both used acc=0.05 and these were equal.
+        assert err_at(0.02) != pytest.approx(err_at(0.05))
+
+    def test_min_effective_acceptance_rate_is_shared(self):
+        """#58: one constant, referenced by both the runtime and the optimizer."""
+        from src.optimize import reject_inference, reject_inference_optimizer
+
+        assert reject_inference.MIN_EFFECTIVE_ACCEPTANCE_RATE == 0.01
+        assert (
+            reject_inference_optimizer.MIN_EFFECTIVE_ACCEPTANCE_RATE is reject_inference.MIN_EFFECTIVE_ACCEPTANCE_RATE
+        )
+
     def test_select_best_ignores_non_finite_calibration_error(self):
         results_df = pd.DataFrame(
             {
@@ -421,7 +457,7 @@ class TestOptunaOptimizer:
     def test_optuna_returns_results(self, inputs):
         """Optuna optimizer should return (DataFrame, dict) tuple."""
         pytest.importorskip("optuna")
-        from src.reject_inference_optimizer import run_reject_inference_optimization_optuna
+        from src.optimize.reject_inference_optimizer import run_reject_inference_optimization_optuna
 
         results_df, best_params = run_reject_inference_optimization_optuna(inputs, risk_target=20.0, n_trials=10)
         assert isinstance(results_df, pd.DataFrame)
@@ -430,7 +466,7 @@ class TestOptunaOptimizer:
     def test_optuna_expected_columns(self, inputs):
         """Optuna results should have expected columns."""
         pytest.importorskip("optuna")
-        from src.reject_inference_optimizer import run_reject_inference_optimization_optuna
+        from src.optimize.reject_inference_optimizer import run_reject_inference_optimization_optuna
 
         results_df, _ = run_reject_inference_optimization_optuna(inputs, risk_target=20.0, n_trials=10)
         expected_cols = {"uplift_factor", "max_risk_multiplier", "feasible", "calibration_error"}
@@ -439,7 +475,7 @@ class TestOptunaOptimizer:
     def test_optuna_n_trials(self, inputs):
         """Number of results should match n_trials."""
         pytest.importorskip("optuna")
-        from src.reject_inference_optimizer import run_reject_inference_optimization_optuna
+        from src.optimize.reject_inference_optimizer import run_reject_inference_optimization_optuna
 
         results_df, _ = run_reject_inference_optimization_optuna(inputs, risk_target=20.0, n_trials=15)
         assert len(results_df) == 15
@@ -447,7 +483,7 @@ class TestOptunaOptimizer:
     def test_optuna_single_best(self, inputs):
         """Exactly one row should be marked as best (if feasible)."""
         pytest.importorskip("optuna")
-        from src.reject_inference_optimizer import run_reject_inference_optimization_optuna
+        from src.optimize.reject_inference_optimizer import run_reject_inference_optimization_optuna
 
         results_df, best_params = run_reject_inference_optimization_optuna(inputs, risk_target=20.0, n_trials=20)
         if best_params:
@@ -620,3 +656,42 @@ class TestCalibrationBasis:
         results_df.loc[3] = [3.0, 2.0, 800.0, 1.2, True, 0.9]
         _, best2 = _select_best(results_df.copy())
         assert best2["uplift_factor"] == 2.0
+
+
+# =============================================================================
+# Optuna early stopping (speedup)
+# =============================================================================
+
+
+class TestOptunaEarlyStopping:
+    def test_stops_after_no_improvement_plateau(self):
+        import optuna
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+        # Objective: best (0.0) is found immediately at x==0, then a flat plateau (never improves).
+        # With patience=5 the study should stop long before the 500-trial ceiling.
+        def objective(trial):
+            trial.suggest_float("x", 0.0, 1.0)
+            return 0.0 if trial.number == 0 else 1.0  # trial 0 sets the best; the rest never beat it
+
+        study = optuna.create_study(direction="minimize")
+        study.optimize(objective, n_trials=500, callbacks=[_make_early_stopping_callback(5)])
+        # trial 0 improves; ~5 stale trials later it stops. Far below the 500 ceiling.
+        assert len(study.trials) < 50
+        assert study.best_value == 0.0  # the best-so-far is preserved
+
+    def test_runs_full_budget_when_improving_every_trial(self):
+        import optuna
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        state = {"v": 100.0}
+
+        def objective(trial):
+            trial.suggest_float("x", 0.0, 1.0)
+            state["v"] -= 1.0  # strictly improves every trial → never stale → never early-stop
+            return state["v"]
+
+        study = optuna.create_study(direction="minimize")
+        study.optimize(objective, n_trials=20, callbacks=[_make_early_stopping_callback(5)])
+        assert len(study.trials) == 20  # no early stop while it keeps improving

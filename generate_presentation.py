@@ -445,16 +445,18 @@ def slide_populations_risk(prs):
     )
 
     tf2 = _add_textbox(slide, Inches(0.8), Inches(4.5), Inches(5.5), Inches(0.5), "", font_size=13)
-    _section_heading(tf2, "Risk Metric: b2_ever_h6", font_size=18)
+    _section_heading(tf2, "Risk Metrics: b2_ever_h6 + HRI", font_size=18)
 
     _code_box(
         slide,
         Inches(0.8),
         Inches(5.1),
         Inches(7),
-        Inches(0.8),
+        Inches(1.1),
         "b2_ever_h6 = multiplier x todu_30ever_h6 / todu_amt_pile_h6\n"
-        "           (default multiplier = 7 for H6, 4 for H3)",
+        "           (default multiplier = 7 for H6, 4 for H3)\n"
+        "hri_h6     = h_num_h6 / h_den_h6   (Harmonized Risk Indicator, no\n"
+        "           multiplier; reported beside b2; selectable optimizer target)",
         font_size=12,
     )
 
@@ -722,7 +724,6 @@ def slide_optimization(prs):
     tf3 = _add_textbox(slide, Inches(7), Inches(4.4), Inches(6), Inches(2.5), "", font_size=13)
     _section_heading(tf3, "Solver & Fallback", font_size=16)
     _bullet(tf3, "scipy.optimize.milp (configurable timeout, default 30s)", bold_prefix="Primary:", font_size=12)
-    _bullet(tf3, "pymoo Genetic Algorithm (N > 2 variables)", bold_prefix="Fallback:", font_size=12)
     _bullet(tf3, "Legacy brute-force enumeration (2 variables)", bold_prefix="Legacy:", font_size=12)
     _add_para(
         tf3,
@@ -1216,7 +1217,6 @@ def slide_reporting(prs):
                 "interactive_allocator.py (Dash, port 8051)",
                 "Real-time portfolio allocation, per-segment risk sliders",
             ],
-            ["Gradio UI", "gradio_dashboard.py", "Simplified results exploration"],
         ],
         font_size=10,
         header_font_size=11,
