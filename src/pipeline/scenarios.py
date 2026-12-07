@@ -529,12 +529,15 @@ def run_scenario_analysis(
     summary_table["selection_optimism_pp"] = np.nan
     summary_table["selection_reselect_pct"] = np.nan
     # risk_ci_sel_* are in the SELECTED indicator's units (HRI % for an HRI-optimised run) — unlike
-    # risk_ci_*, which always decorates the b2 column. The column says which.
-    summary_table["selection_ci_indicator"] = None
+    # risk_ci_*, which always decorates the b2 column. Outside b2 a column says which; a b2 table
+    # keeps its layout.
+    if settings.risk_indicator != "b2_ever_h6":
+        summary_table["selection_ci_indicator"] = None
     if sel_boot is not None:
         mask_opt = summary_table["Metric"] == "Optimum selected"
         if mask_opt.any():
-            summary_table.loc[mask_opt, "selection_ci_indicator"] = sel_indicator.key
+            if "selection_ci_indicator" in summary_table.columns:
+                summary_table.loc[mask_opt, "selection_ci_indicator"] = sel_indicator.key
             summary_table.loc[mask_opt, "risk_ci_sel_lower"] = sel_boot.risk_ci_sel_lower
             summary_table.loc[mask_opt, "risk_ci_sel_upper"] = sel_boot.risk_ci_sel_upper
             summary_table.loc[mask_opt, "selection_optimism_pp"] = sel_boot.selection_optimism_pp

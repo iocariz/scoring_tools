@@ -292,3 +292,29 @@ def test_scenario_bootstrap_follows_the_selected_indicator():
     hri_settings = SimpleNamespace(risk_indicator="hri_h6", selected_indicator=HRI_H6, multiplier=7.0)
     assert _selection_bootstrap_basis(b2_settings, "b2-shrinkage", "hri-shrinkage") == (B2_H6, 7.0, "b2-shrinkage")
     assert _selection_bootstrap_basis(hri_settings, "b2-shrinkage", "hri-shrinkage") == (HRI_H6, 1.0, "hri-shrinkage")
+
+
+def test_hri_indicator_refuses_a_rejected_demand_without_hri():
+    """Swap-in production with no HRI would make every looser mask look safer than it is."""
+    from src.core.risk_indicators import HRI_H6
+
+    rep_cells = pd.DataFrame({"v0": [2], "v1": [2], "oa_amt_h0_rep": [5000.0],
+                              "todu_30ever_h6_rep": [0.0], "todu_amt_pile_h6_rep": [5000.0]})  # fmt: skip
+    rejected = pd.DataFrame({"v0": [2] * 30, "v1": [2] * 30, "oa_amt_h0": [100.0] * 30})
+    res = selection_aware_bootstrap(
+        _hri_loans(), _grid_2x2(), [MASK_SAFE, MASK_ALL], ["v0", "v1"], threshold=0.1, multiplier=1.0,
+        n_bootstraps=20, rejected_loans=rejected, rep_cells=rep_cells, indicator=HRI_H6,
+    )  # fmt: skip
+    assert res is None
+
+
+def test_b2_partial_outcome_counts_in_production_and_in_neither_risk_sum():
+    loans = _booked_loans()
+    loans.loc[loans.index[:50], "todu_amt_pile_h6"] = np.nan  # numerator present, exposure missing
+    res = selection_aware_bootstrap(
+        loans, _grid_2x2(), [MASK_SAFE, MASK_ALL], ["v0", "v1"], threshold=1.0, n_bootstraps=20
+    )
+    complete = loans.dropna(subset=["todu_30ever_h6", "todu_amt_pile_h6"])
+    assert res.candidate_production_orig[1] == loans["oa_amt_h0"].sum()
+    expected = 7 * 100 * complete["todu_30ever_h6"].sum() / complete["todu_amt_pile_h6"].sum()
+    assert np.isclose(res.candidate_risk_orig[1], expected)

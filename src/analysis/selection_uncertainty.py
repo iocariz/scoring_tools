@@ -191,6 +191,15 @@ def selection_aware_bootstrap(
         and not rep_cells.empty
         and "oa_amt_h0_rep" in rep_cells.columns
     )
+    rep_pair = (f"{indicator.num_col}_rep", f"{indicator.den_col}_rep")
+    if has_rep and indicator is not B2_H6 and not set(rep_pair) <= set(rep_cells.columns):
+        # The rejected demand would add production to every looser mask and no risk: the
+        # re-selection would favour them. No number rather than a biased one.
+        logger.warning(
+            f"selection_aware_bootstrap: the rejected demand carries no {list(rep_pair)} — its {indicator.key} "
+            "is unknown, so re-selection cannot be simulated. Skipping."
+        )
+        return None
     if has_rep:
         cell_pos_all = _loans_to_cells(rep_cells, variables, grid.cell_index)
         rep_columns = (
