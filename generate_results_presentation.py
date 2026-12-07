@@ -27,9 +27,10 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
-from plot_risk_surface import _discover_segments, _load_unit, _reporting_supersegments
-from src import presentation_charts as pc
-from src.risk_surface import aggregate_to_cells, build_risk_surface_figure, classify_cells
+from src.report import presentation_charts as pc
+from src.report.consolidation import _oot_counts_text
+from src.report.risk_surface import aggregate_to_cells, build_risk_surface_figure, classify_cells
+from src.report.risk_surface_batch import _discover_segments, _load_unit, _reporting_supersegments
 
 NAVY = RGBColor(0x2C, 0x3E, 0x50)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
@@ -145,7 +146,13 @@ def _all_surface_units(
         if u is None:
             continue
         loaded[seg_dir.name] = u
-        cells = aggregate_to_cells(classify_cells(u[0], u[1], u[2]), u[2], u[3])
+        try:
+            # #49: skip a segment whose summary lacks the risk columns rather
+            # than putting a fabricated flat-0 surface on a management slide.
+            cells = aggregate_to_cells(classify_cells(u[0], u[1], u[2]), u[2], u[3])
+        except ValueError as e:
+            logger.warning(f"[{seg_dir.name}] skipping risk surface: {e}")
+            continue
         if not cells.empty:
             units.append((seg_dir.name, cells, u[2]))
     if include_supersegments and not only:
@@ -154,8 +161,12 @@ def _all_surface_units(
             if len({tuple(x[2]) for x in us}) != 1:
                 continue
             variables, mult = us[0][2], us[0][3]
-            long = pd.concat([classify_cells(s, a, variables) for s, a, _v, _m in us], ignore_index=True)
-            cells = aggregate_to_cells(long, variables, mult)
+            try:
+                long = pd.concat([classify_cells(s, a, variables) for s, a, _v, _m in us], ignore_index=True)
+                cells = aggregate_to_cells(long, variables, mult)
+            except ValueError as e:
+                logger.warning(f"[{name}] skipping supersegment risk surface: {e}")
+                continue
             if not cells.empty:
                 units.append((f"{name} (supersegment)", cells, variables))
     return units
@@ -335,11 +346,9 @@ def _recommendation_bullets(total, bt):
             )
         )
     if bt is not None and not bt.empty and "drift_flag" in bt.columns:
-        vc = bt["drift_flag"].value_counts().to_dict()
         out.append(
             (
-                f"Out-of-time validation: {vc.get('OK', 0)} OK, {vc.get('INCONCLUSIVE', 0)} inconclusive, "
-                f"{vc.get('DRIFT', 0)} drift across {len(bt)} backtested segments (noise-aware).",
+                f"Out-of-time validation: {_oot_counts_text(bt)} across {len(bt)} segments in the backtest (noise-aware).",
                 GREY,
             )
         )

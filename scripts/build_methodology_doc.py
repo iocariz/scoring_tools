@@ -14,7 +14,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-OUTPUT_PATH = Path(__file__).resolve().parent.parent / "methodology.docx"
+OUTPUT_PATH = Path(__file__).resolve().parent.parent / "docs" / "methodology.docx"
 
 PRIMARY = RGBColor(0x14, 0x3D, 0x6B)
 ACCENT = RGBColor(0x4A, 0x6F, 0xA5)
@@ -105,17 +105,6 @@ def _add_formula(doc: Document, text: str) -> None:
     p.paragraph_format.space_after = Pt(8)
 
 
-def _add_code_block(doc: Document, text: str) -> None:
-    p = doc.add_paragraph()
-    for line in text.splitlines():
-        run = p.add_run(line + "\n")
-        run.font.name = "Consolas"
-        run.font.size = Pt(10)
-        run.font.color.rgb = MUTED
-    p.paragraph_format.left_indent = Cm(0.6)
-    p.paragraph_format.space_after = Pt(8)
-
-
 def build_document() -> Document:  # noqa: PLR0915 - long but linear document builder
     doc = Document()
 
@@ -153,7 +142,7 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
     aud_run.font.color.rgb = MUTED
 
     doc.add_paragraph()
-    meta_table = doc.add_table(rows=6, cols=2)
+    meta_table = doc.add_table(rows=7, cols=2)
     meta_table.style = "Light List Accent 1"
     meta_rows = [
         (
@@ -164,6 +153,11 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
         ("Status", "For management and internal review"),
         ("Review cadence", "On material methodology change; annual otherwise"),
         ("Primary risk metric", "b2_ever_h6 — annualised, exposure-weighted 6-month vintage delinquency rate"),
+        (
+            "Harmonized Risk Indicator",
+            "hri_h6 = h_num_h6 / h_den_h6 (no multiplier) — reported beside b2 everywhere; "
+            "selectable as the optimisation target via risk_indicator/optimum_hri",
+        ),
         ("Decision artefact", "Pareto-efficient menu of cutoff policies with bootstrap CIs and out-of-time validation"),
     ]
     for i, (k, v) in enumerate(meta_rows):
@@ -341,7 +335,7 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
             [
                 "5",
                 "Optimization",
-                "MILP over monotonic cutoff combinations at ~50 risk targets; Pareto filter; optional GA fallback for N>2 if infeasible",
+                "MILP over monotonic cutoff combinations at ~50 risk targets; Pareto filter; infeasible -> explicit error",
                 "Globally optimal policies under explicit constraints — not greedy heuristics.",
             ],
             [
@@ -506,6 +500,38 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
         "as part of grid aggregation — the per-bin sums are multiplied by annual_coef (identical to "
         "scaling each row first) — so risk and production are comparable across runs of different "
         "lengths and across segments observed over different windows.",
+    )
+
+    _add_heading(doc, "5.4 The Harmonized Risk Indicator (HRI)", 2)
+    _add_paragraph(
+        doc,
+        "A second risk metric is computed and reported beside b2 across every surface (summary "
+        "tables, segment and consolidated reports, backtest): the Harmonized Risk Indicator, a "
+        "plain ratio with no annualisation multiplier:",
+    )
+    _add_formula(doc, "hri_h6 = h_num_h6 / h_den_h6        (hri_h3 analogously)")
+    _add_bullets(
+        doc,
+        [
+            "The h_* source columns are optional: extracts without them simply run without HRI (one warning, no other change).",
+            "Aggregation is identical to b2: numerators and denominators are summed and the ratio is recomputed — rates are never averaged.",
+            "Swap-in (repesca) HRI is shown as '—' unless HRI is the optimisation target: rejected applications carry no HRI outcomes, and no model invents them in display-only mode.",
+        ],
+    )
+    _add_paragraph(
+        doc,
+        "The optimisation target is selectable: risk_indicator = 'b2_ever_h6' (default) or 'hri_h6'. "
+        "In HRI mode the MILP risk budget, the efficient-frontier ordering and the scenario selection "
+        "all run on hri_h6 against a dedicated target (optimum_hri, expressed in HRI-% units — a "
+        "different scale from optimum_risk, which carries the x7 annualisation). A dedicated HRI "
+        "model pair (rate + denominator) is trained to price rejected applications, and the "
+        "reject-inference uplift and stress conservatism then apply to the HRI numerator exactly as "
+        "they do to b2. Both indicators remain reported side by side regardless of which is "
+        "targeted. Guardrails: the run fails loudly if the h_* columns are missing, pre-trained "
+        "model reuse is refused, the out-of-time (MR) check keeps the frozen main-period cutoffs, "
+        "and the b2-basis bootstrap confidence intervals are skipped with an explicit warning "
+        "(HRI confidence intervals are a documented pending item). Switching the target indicator "
+        "changes cutoffs and is governed like any material methodology change.",
     )
 
     # ====================================================================
@@ -1096,35 +1122,16 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
         "those constraints; (b) the dashboard's Pin Mode lets analysts cycle cells through "
         "unpinned -> accept -> reject and re-run the MILP interactively to see the impact.",
     )
-    _add_heading(doc, "9.7 Solver and fallbacks", 2)
+    _add_heading(doc, "9.7 Solver and infeasibility", 2)
     _add_paragraph(
         doc,
         "The MILP is solved by scipy.optimize.milp (HiGHS backend) with a configurable time limit "
-        "(milp_time_limit, default 30 seconds). If the solver returns infeasible — typically because "
-        "of an aggressive risk target combined with tight swap-in caps — the platform falls back:",
-    )
-    _add_table(
-        doc,
-        ["Case", "Fallback", "Why"],
-        [
-            [
-                "N > 2 dimensions, infeasible",
-                "Genetic algorithm via pymoo (NSGA-II)",
-                "Handles large combinatorial spaces; produces a near-optimal Pareto frontier rather than a single point.",
-            ],
-            [
-                "N = 2 dimensions, infeasible",
-                "Legacy enumeration over all monotonic combinations",
-                "The 2D space is small enough to brute-force; produces the exact frontier.",
-            ],
-            ["MILP returns optimal", "Use directly", "Standard path"],
-        ],
-    )
-    _add_paragraph(
-        doc,
-        "Every fallback is logged so reviewers can see when and why the exact solver did not "
-        "return a solution. Fallback frequency is itself a methodology indicator: a segment that "
-        "frequently falls back is signalling that its constraint set is over-binding.",
+        "(milp_time_limit, default 30 seconds). There is no fallback optimizer: if no risk target "
+        "is feasible — typically an aggressive target combined with tight swap-in caps, cell pins "
+        "or cutoff-ordering constraints — the segment stops with an explicit error naming the "
+        "active constraints. A heuristic fallback would either drop constraints or return a "
+        "non-optimal frontier, so failing loudly is the safer governance behaviour; the analyst "
+        "loosens a constraint and re-runs.",
     )
 
     # ====================================================================
@@ -1312,6 +1319,16 @@ def build_document() -> Document:  # noqa: PLR0915 - long but linear document bu
         "bins where b2_main_h3 is NaN automatically fall back to linear; mr_extrapolation_risk_"
         "multiplier (default 3.0) caps extrapolated risk relative to main; mr_extrapolation_hard_"
         "cap (default 15%) caps absolute extrapolated risk.",
+    )
+    _add_paragraph(
+        doc,
+        "Account-level reconstruction. The MR surface is rebuilt per booked account by maturity: seasoned "
+        "accounts keep their observed H6; accounts with 3 to 5 months of seasoning (tier 2) receive the bin's "
+        "H3 -> H6 forecast. That forecast is evaluated once per bin on the cohort's aggregate H3, "
+        "t = max(curve(H3_bin), H3_bin), and allocated to the accounts in proportion to their own H3, "
+        "normalised by the production-weighted mean H3 so the reconstructed bin rate equals t (the accounts' "
+        "H6 exposure is pro-rated by production). Applying the nonlinear curve to each account's sparse H3 and "
+        "averaging would not reproduce the curve at the bin level; this was corrected on 2026-10-31.",
     )
     _add_heading(doc, "11.3 Risk production summary on MR", 2)
     _add_paragraph(
