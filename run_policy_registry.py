@@ -36,11 +36,12 @@ from pathlib import Path
 import pandas as pd
 from loguru import logger
 
-from run_backtest import _discover_segments, _scenario_suffix
-from src.backtest import BacktestError, derive_holdout_window, load_frozen_policy
-from src.config import PreprocessingSettings
-from src.constants import StatusName
-from src.policy_registry import (
+from src.core.config import PreprocessingSettings
+from src.core.constants import StatusName
+from src.data.preprocess_improved import _run_data_transformations
+from src.governance.backtest import BacktestError, _safe_segment_name, build_holdout_window, load_frozen_policy
+from src.governance.backtest_runner import _discover_segments, _scenario_suffix
+from src.governance.policy_registry import (
     REGISTRY_DIR,
     PolicyComparison,
     bin_edges_match,
@@ -48,13 +49,16 @@ from src.policy_registry import (
     compare_policies,
     get_champion,
     load_registry,
+    policy_id_for_settings,
     register_policy,
+    registry_path,
     settings_bin_edges,
+    settings_bin_sources,
+    unfrozen_bin_vars,
     write_comparison_consolidated,
     write_comparison_report,
 )
-from src.preprocess_improved import _run_data_transformations
-from src.reproducibility import _accepted_set_hash
+from src.governance.reproducibility import _accepted_set_hash
 
 # --------------------------------------------------------------------------- #
 # Register / list
@@ -85,25 +89,52 @@ def register_all(
             continue
         reg = register_policy(entry, make_champion=make_champion, registry_dir=registry_dir)
         role = "champion" if reg["champion_policy_id"] == entry.policy_id else "challenger"
-        logger.info(f"[{entry.segment}] registered {entry.policy_id} ({role}) → {registry_dir}/{entry.segment}.json")
+        logger.info(
+            f"[{entry.segment}] registered {entry.policy_id} ({role}) → {registry_path(entry.segment, registry_dir)}"
+        )
         n += 1
     return n
+
+
+def _registry_stems_for(segment: str, data_dir: Path) -> set[str]:
+    """Registry file stems a ``--segments`` value may refer to: the value itself (a name or a
+    filter) and the filter recorded in that segment's frozen config, both flattened."""
+    stems = {_safe_segment_name(segment)}
+    config_path = data_dir / segment / "config_segment.toml"
+    if config_path.exists():
+        try:
+            cfg = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            segment_filter = cfg.get("preprocessing", cfg).get("segment_filter")
+        except (tomllib.TOMLDecodeError, OSError):
+            logger.warning(f"Could not read {config_path}; matching '{segment}' by name only.")
+            segment_filter = None
+        if segment_filter:
+            stems.add(_safe_segment_name(str(segment_filter)))
+    return stems
+
+
+def _segment_maturity(maturity_months: int | None, settings) -> int:
+    """An explicit --maturity-months applies to every segment; otherwise each segment uses its own
+    ``mr_maturity_months``, as the backtest does (#64)."""
+    return maturity_months if maturity_months is not None else settings.mr_maturity_months
 
 
 def list_all(
     data_dir: str | Path = "output", segments: list[str] | None = None, registry_dir: Path = REGISTRY_DIR
 ) -> int:
     """Print each requested segment's registry (champion + history). Returns segment count shown."""
-    # Segment names come from the filesystem registry, optionally filtered by --segments.
+    # Registries are files named after the flattened segment filter. --segments takes segment
+    # NAMES (output dir names), so each name is resolved through its frozen config's filter.
     reg_dir = Path(registry_dir)
     names = sorted(p.stem for p in reg_dir.glob("*.json")) if reg_dir.exists() else []
     if segments:
-        names = [n for n in names if n in segments]
+        wanted = {stem for segment in segments for stem in _registry_stems_for(segment, Path(data_dir))}
+        names = [n for n in names if n in wanted]
     if not names:
         logger.warning(f"No registries under {registry_dir}" + (f" for {segments}" if segments else ""))
         return 0
     for name in names:
-        reg = load_registry(name, registry_dir)
+        reg = load_registry(name, registry_dir, by_file_stem=True)
         champ = reg.get("champion_policy_id")
         logger.info(f"=== {name} === champion: {champ or '(none)'} | {len(reg['policies'])} policy(ies)")
         for p in reg["policies"]:
@@ -148,14 +179,44 @@ def compare_segment(
         )
 
     challenger_set, _ = load_frozen_policy(seg_data_dir, variables, suffix)
-    challenger_id = f"{segment}-{_accepted_set_hash(challenger_set)[:8]}"
+    challenger_id = policy_id_for_settings(settings, _accepted_set_hash(challenger_set))
     champion_set = champion.accepted_set()
+
+    # Frozen edges are mandatory (same posture as backtest_segment): a bin
+    # without explicit edges would be RE-LEARNED on today's population inside
+    # _run_data_transformations below, silently redefining the score regions
+    # both policies' cell coordinates refer to.
+    unfrozen = unfrozen_bin_vars(settings)
+    if unfrozen:
+        logger.error(f"[{segment}] bin(s) {unfrozen} have no explicit bin_edges — refusing to compare.")
+        return PolicyComparison(
+            segment=segment,
+            basis="realized_oot",
+            sufficient=False,
+            message=f"bin(s) {unfrozen} have no explicit bin_edges in config_segment.toml — comparing would "
+            "re-learn edges on the current population and score different score regions",
+            champion_policy_id=champion.policy_id,
+            challenger_policy_id=challenger_id,
+        )
 
     # Audit #31: the champion's cell indices are only meaningful on the bin
     # edges it was registered with — refuse to score it on different edges
-    # (the comparison would silently evaluate a different policy).
+    # (the comparison would silently evaluate a different policy). An empty
+    # champion.bin_edges (pre-guard registration) is refused too: the guard
+    # cannot verify anything against it.
     current_edges = settings_bin_edges(settings)
-    if champion.bin_edges and not bin_edges_match(champion.bin_edges, current_edges):
+    if not champion.bin_edges:
+        logger.error(f"[{segment}] champion has no frozen bin edges — refusing to compare.")
+        return PolicyComparison(
+            segment=segment,
+            basis="realized_oot",
+            sufficient=False,
+            message="champion was registered without frozen bin edges — its cell indices cannot be validated; "
+            "re-register the champion from a run with explicit bin_edges",
+            champion_policy_id=champion.policy_id,
+            challenger_policy_id=challenger_id,
+        )
+    if not bin_edges_match(champion.bin_edges, current_edges):
         logger.error(
             f"[{segment}] champion bin edges differ from the current config "
             f"(champion: {champion.bin_edges} | current: {current_edges}) — refusing to compare."
@@ -182,18 +243,55 @@ def compare_segment(
             challenger_policy_id=challenger_id,
         )
 
+    # F9: identical edges on a different raw score define a DIFFERENT policy.
+    # Legacy entries remain readable, but cannot be compared without evidence
+    # of their original source mapping. Never infer that mapping from today's config.
+    current_sources = settings_bin_sources(settings)
+    missing_sources = [v for v in variables if not champion.bin_sources.get(v) or not current_sources.get(v)]
+    source_mismatch = [
+        v for v in variables if v not in missing_sources and champion.bin_sources[v] != current_sources[v]
+    ]
+    if missing_sources or source_mismatch:
+        message = (
+            f"missing frozen score sources for {missing_sources} — verify the current sources and "
+            "re-register the champion from its original run with explicit sources before comparing"
+            if missing_sources
+            else f"score sources changed since champion registration for {source_mismatch} — "
+            "restore the original source mapping; comparing would score a different policy"
+        )
+        logger.error(f"[{segment}] {message} — refusing to compare.")
+        return PolicyComparison(
+            segment=segment,
+            basis="realized_oot",
+            sufficient=False,
+            message=message,
+            champion_policy_id=champion.policy_id,
+            challenger_policy_id=challenger_id,
+        )
+
+    # #41: a one-sided holdout override was silently ignored (fell through to
+    # auto-derive) — refuse loudly so a partial --holdout-start/--holdout-end
+    # doesn't quietly evaluate a different window than the user intended.
+    if bool(holdout_start) != bool(holdout_end):
+        logger.error(
+            f"[{segment}] holdout override requires BOTH --holdout-start and --holdout-end "
+            f"(got start={holdout_start!r}, end={holdout_end!r})."
+        )
+        return PolicyComparison(
+            segment=segment,
+            basis="realized_oot",
+            sufficient=False,
+            message="one-sided holdout override — pass both --holdout-start and --holdout-end, or neither",
+            champion_policy_id=champion.policy_id,
+            challenger_policy_id=challenger_id,
+        )
+
     # Bin the full population with the frozen edges, then slice the matured out-of-time cohort.
+    # An explicit override is validated against the auto-path invariants (ordering /
+    # disjoint-from-training / H6-maturity) — a bad override raises BacktestError,
+    # caught per-segment by compare_all (audit #2).
     data_clean = _run_data_transformations(full_data, settings)
-    if holdout_start and holdout_end:
-        window = {
-            "start": pd.to_datetime(holdout_start),
-            "end": pd.to_datetime(holdout_end),
-            "reference_date": pd.to_datetime(data_clean["mis_date"]).max(),
-            "maturity_months": maturity_months,
-            "sufficient": True,
-        }
-    else:
-        window = derive_holdout_window(data_clean, settings, maturity_months)
+    window = build_holdout_window(data_clean, settings, maturity_months, holdout_start, holdout_end)
 
     if not window["sufficient"]:
         return PolicyComparison(
@@ -235,7 +333,7 @@ def compare_all(
     data_dir: str | Path = "output",
     out_dir: str | Path = "output/policy_registry",
     scenario: str = "base",
-    maturity_months: int = 6,
+    maturity_months: int | None = None,
     segments: list[str] | None = None,
     holdout_start: str | None = None,
     holdout_end: str | None = None,
@@ -259,10 +357,12 @@ def compare_all(
                 seg_dir,
                 registry_dir=registry_dir,
                 suffix=suffix,
-                maturity_months=maturity_months,
+                maturity_months=_segment_maturity(maturity_months, settings),
                 holdout_start=holdout_start,
                 holdout_end=holdout_end,
             )
+            # Inside the try: a report that cannot be written must not abort the other segments.
+            write_comparison_report(cmp, out_dir, suffix)
         except BacktestError as e:
             logger.error(f"[{seg_dir.name}] compare failed: {e}")
             continue
@@ -270,7 +370,6 @@ def compare_all(
             logger.exception(f"[{seg_dir.name}] unexpected compare error")
             continue
 
-        write_comparison_report(cmp, out_dir, suffix)
         results.append(cmp)
         if cmp.sufficient:
             logger.info(
@@ -310,7 +409,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenario", default="base", help="Scenario suffix (default: base).")
     parser.add_argument("--segments", "-s", nargs="+", default=None, help="Subset of segments (default: all).")
     parser.add_argument("--make-champion", action="store_true", help="With --register: promote to champion.")
-    parser.add_argument("--maturity-months", type=int, default=6, help="Months of seasoning for H6 maturity.")
+    parser.add_argument(
+        "--maturity-months",
+        type=int,
+        default=None,
+        help="Months of seasoning for H6 maturity (default: each segment's mr_maturity_months).",
+    )
     parser.add_argument("--holdout-start", default=None, help="Override: held-out window start (YYYY-MM-DD).")
     parser.add_argument("--holdout-end", default=None, help="Override: held-out window end (YYYY-MM-DD).")
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
@@ -341,14 +445,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # --compare: load the SAS once, shared across segments.
-    from run_batch import load_and_standardize_data
+    from src.data.data_manager import load_configured_data
+    from src.pipeline.batch_config import load_base_config
 
-    with open(args.config, "rb") as f:
-        base_cfg = tomllib.load(f).get("preprocessing", {})
-    data_path = base_cfg.get("data_path", "data/demanda_direct_out.sas7bdat")
-    full_data = load_and_standardize_data(data_path)
+    base_cfg = load_base_config(args.config)
+    full_data = load_configured_data(base_cfg)  # configured path + sas_encoding (#64)
     if full_data is None:
-        logger.error(f"Could not load/standardize data from {data_path}")
+        logger.error(f"Could not load/standardize data from {base_cfg.get('data_path')}")
         return 1
 
     results = compare_all(

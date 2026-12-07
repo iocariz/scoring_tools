@@ -11,7 +11,9 @@ Snapshot of `config.toml` at time of writing (the per-run truth is captured in `
 |---|---|---|---|---|---|---|
 | `multiplier` | 7 | 7.0 | `config.py` (multiplier field) | **FIXED** | `todu_amt_pile_h6` is the **sum** of outstanding over months **H0..H6 = 7 months**; the `7` in `b2_ever_h6 = 7·Σ(todu_30ever_h6)/Σ(todu_amt_pile_h6)` converts that sum to the average monthly outstanding. **Not a tuning knob** — its large sensitivity-sweep impact is a guardrail signal (changing it mis-scales the denominator). | Nobody (locked to the metric definition) |
 | `multiplier_h3` | 4 | 4.0 | `config.py` | **FIXED** | Same logic, H0..H3 = 4 months. | Nobody |
-| `optimum_risk` | per-segment (`segments.toml`; e.g. no_premium_cd = 1.40) | 1.1 | `config.py` / `segments.toml` | **Core** | The risk target (%) the optimizer selects against. Defines the policy. | Model owner / portfolio policy |
+| `optimum_risk` | per-segment (`segments.toml`; e.g. no_premium_cd = 1.40) | 1.1 | `config.py` / `segments.toml` | **Core** | The risk target (%) the optimizer selects against (b2 units). Defines the policy. | Model owner / portfolio policy |
+| `risk_indicator` | `b2_ever_h6` | `b2_ever_h6` | `config.py` | **Core** | Which indicator the optimizer targets: `b2_ever_h6` (classic) or `hri_h6` (Harmonized Risk Indicator, `h_num_h6/h_den_h6`, no multiplier). Both are always reported; switching the target changes cutoffs and requires re-validation. In hri mode: model reuse refused, MR keeps the frozen main mask, b2-basis bootstrap CIs skipped (HRI CIs pending). | Model owner / portfolio policy |
+| `optimum_hri` | unset | unset (required iff `risk_indicator="hri_h6"`) | `config.py` | **Core** | The HRI target (%) when HRI is the optimization target. HRI-% units — NOT comparable to `optimum_risk`'s ×7-annualised b2 scale. `risk_step`/resimulation targets follow the selected indicator's units. | Model owner / portfolio policy |
 | `risk_step` | 0.1 | 0.1 | `config.py` | **Core** | Pareto-frontier resolution (%). | Model owner |
 | `variables` / `inference_variables` / `bins` / `directions` | per-config | — | `config.toml` | **Core** | The score grid, model features, bin edges, and monotonicity. Bin edges are **frozen per run** (learned once on the demand population) and must be reused to reproduce. | Model owner |
 | `stress_mode` | `disabled` | `global` | `config.py` | **Tuning** | Stress factor mode. Material (±29% on no_premium in M3) **but segment-dependent**. `disabled` avoids stress×parceling double-counting (guardrail at `pipeline/preprocessing.py`). | Governed change + re-validation |
@@ -44,7 +46,7 @@ optimism; #32b) and is never used for selection; the M4 backtest is the unbiased
 tuned-vs-untuned comparison is non-nested CV — best-of-N-trials configs keep some winner's-curse optimism vs untuned
 models. On cd-only training the #32/#33 fixes flip the selection Linear Regression → Lasso (α≈0.7), production +4.5%
 at ~flat risk; validate the pooled `total` selection at the next M5 re-pin. See the #7/#32/#33 entries in
-`todo-list.md`.
+`docs/todo-list.md`.
 
 ## Reproducing the snapshot these values pin to
 Each run writes `output/<segment>/data/run_lineage.json` (M2) capturing the data file **SHA-256**, mtime, row count, git

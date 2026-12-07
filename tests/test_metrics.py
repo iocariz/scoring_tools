@@ -2,17 +2,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.metrics import (
+from src.model.metrics import (
     bootstrap_confidence_interval,
-    calc_iv,
     calculate_lift_table,
-    calculate_psi_by_period,
     calculate_rejection_thresholds,
     compute_metrics,
     compute_precision_recall,
     delong_test,
     ks_statistic,
-    train_logistic_regression,
 )
 
 # =============================================================================
@@ -97,6 +94,15 @@ class TestBootstrapConfidenceInterval:
         assert len(gini_ci) == 2
         assert len(ks_ci) == 2
 
+    def test_single_class_returns_nan_ci(self):
+        # No resample can produce a Gini/KS (target is single-class) → CI is undefined
+        # → NaN, not the old (0.0, 0.0) sentinel that reads as a real, tight CI. Audit #12.
+        y_true = pd.Series(np.zeros(60, dtype=int))
+        y_scores = pd.Series(np.random.RandomState(42).rand(60))
+        gini_ci, ks_ci = bootstrap_confidence_interval(y_true, y_scores, n_iterations=20)
+        assert np.isnan(gini_ci[0]) and np.isnan(gini_ci[1])
+        assert np.isnan(ks_ci[0]) and np.isnan(ks_ci[1])
+
     def test_lower_bound_less_than_upper(self):
         np.random.seed(42)
         y_true = pd.Series(np.random.randint(0, 2, 100))
@@ -154,171 +160,6 @@ class TestCalculateRejectionThresholds:
         assert result["5%"] <= result["10%"]
         assert result["10%"] <= result["20%"]
         assert result["20%"] <= result["50%"]
-
-
-# =============================================================================
-# calculate_psi_by_period Tests (metrics.py version)
-# =============================================================================
-
-
-class TestCalculatePsiMetrics:
-    def _make_data(self, ref_scores, act_scores, ref_dates, act_dates):
-        ref_df = pd.DataFrame({"date": ref_dates, "score": ref_scores})
-        act_df = pd.DataFrame({"date": act_dates, "score": act_scores})
-        return pd.concat([ref_df, act_df], ignore_index=True)
-
-    def test_identical_distributions(self):
-        np.random.seed(42)
-        scores = np.random.normal(500, 100, 200)
-        ref_dates = [pd.Timestamp("2023-01-15")] * 200
-        act_dates = [pd.Timestamp("2023-06-15")] * 200
-
-        data = self._make_data(scores, scores, ref_dates, act_dates)
-        result = calculate_psi_by_period(
-            data,
-            date_column="date",
-            score_column="score",
-            start_date_ref=pd.Timestamp("2023-01-01"),
-            end_date_ref=pd.Timestamp("2023-02-01"),
-            start_date_act=pd.Timestamp("2023-06-01"),
-            end_date_act=pd.Timestamp("2023-07-01"),
-            buckets=5,
-            show_plots=False,
-        )
-        assert isinstance(result, pd.DataFrame)
-        # Identical distributions -> PSI close to 0
-        assert result["PSI"].sum() < 0.1
-
-    def test_invalid_date_type_raises(self):
-        data = pd.DataFrame({"date": ["2023-01-01"], "score": [500]})
-        with pytest.raises(ValueError, match="pd.Timestamp"):
-            calculate_psi_by_period(
-                data,
-                date_column="date",
-                score_column="score",
-                start_date_ref="2023-01-01",
-                end_date_ref="2023-02-01",
-                start_date_act="2023-06-01",
-                end_date_act="2023-07-01",
-                buckets=5,
-            )
-
-    def test_no_buckets_or_breakpoints_raises(self):
-        data = pd.DataFrame({"date": [pd.Timestamp("2023-01-01")], "score": [500]})
-        with pytest.raises(ValueError, match="Either buckets or breakpoints"):
-            calculate_psi_by_period(
-                data,
-                date_column="date",
-                score_column="score",
-                start_date_ref=pd.Timestamp("2023-01-01"),
-                end_date_ref=pd.Timestamp("2023-02-01"),
-                start_date_act=pd.Timestamp("2023-06-01"),
-                end_date_act=pd.Timestamp("2023-07-01"),
-            )
-
-    def test_with_breakpoints(self):
-        np.random.seed(42)
-        ref_scores = np.random.normal(500, 100, 100)
-        act_scores = np.random.normal(520, 100, 100)
-        ref_dates = [pd.Timestamp("2023-01-15")] * 100
-        act_dates = [pd.Timestamp("2023-06-15")] * 100
-
-        data = self._make_data(ref_scores, act_scores, ref_dates, act_dates)
-        result = calculate_psi_by_period(
-            data,
-            date_column="date",
-            score_column="score",
-            start_date_ref=pd.Timestamp("2023-01-01"),
-            end_date_ref=pd.Timestamp("2023-02-01"),
-            start_date_act=pd.Timestamp("2023-06-01"),
-            end_date_act=pd.Timestamp("2023-07-01"),
-            breakpoints=[200, 400, 600, 800],
-            show_plots=False,
-        )
-        assert isinstance(result, pd.DataFrame)
-        assert "PSI" in result.columns
-
-    def test_low_cardinality_no_crash(self):
-        """Audit #12: a low-cardinality score makes np.percentile emit duplicate breakpoints,
-        which used to crash np.histogram. De-dup + guard now returns a frame instead of raising."""
-        ref_scores = [0, 0, 0, 0, 1] * 20  # two distinct values, heavy ties
-        act_scores = [0, 1, 1, 1, 1] * 20
-        data = self._make_data(
-            ref_scores, act_scores, [pd.Timestamp("2023-01-15")] * 100, [pd.Timestamp("2023-06-15")] * 100
-        )
-        result = calculate_psi_by_period(
-            data,
-            date_column="date",
-            score_column="score",
-            start_date_ref=pd.Timestamp("2023-01-01"),
-            end_date_ref=pd.Timestamp("2023-02-01"),
-            start_date_act=pd.Timestamp("2023-06-01"),
-            end_date_act=pd.Timestamp("2023-07-01"),
-            buckets=10,
-            show_plots=False,
-        )
-        assert isinstance(result, pd.DataFrame)
-        assert "PSI" in result.columns  # no exception raised
-
-
-# =============================================================================
-# calc_iv Tests
-# =============================================================================
-
-
-class TestCalcIV:
-    def test_basic_iv(self):
-        df = pd.DataFrame({"var": ["A", "A", "A", "B", "B", "B", "C", "C", "C"], "target": [1, 0, 0, 0, 0, 0, 1, 1, 0]})
-        iv = calc_iv(df, "var", "target")
-        assert isinstance(iv, float)
-        assert iv >= 0
-
-    def test_high_iv_good_predictor(self):
-        """Variable perfectly separating targets should have high IV."""
-        df = pd.DataFrame(
-            {
-                "var": ["good"] * 100 + ["bad"] * 100,
-                "target": [0] * 100 + [1] * 100,
-            }
-        )
-        iv = calc_iv(df, "var", "target")
-        assert iv > 0.3  # Strong predictive power
-
-    def test_random_variable_low_iv(self):
-        np.random.seed(42)
-        n = 1000
-        df = pd.DataFrame(
-            {
-                "var": np.random.choice(["A", "B", "C"], n),
-                "target": np.random.randint(0, 2, n),
-            }
-        )
-        iv = calc_iv(df, "var", "target")
-        assert iv < 0.1  # Weak or no predictive power
-
-
-# =============================================================================
-# train_logistic_regression Tests
-# =============================================================================
-
-
-class TestTrainLogisticRegression:
-    def test_basic_training(self):
-        np.random.seed(42)
-        X = pd.DataFrame({"x1": np.random.randn(100), "x2": np.random.randn(100)})
-        y = (X["x1"] + X["x2"] > 0).astype(int)
-        model, X_standardized = train_logistic_regression(X, y)
-        assert hasattr(model, "predict")
-        assert X_standardized.shape == X.shape
-
-    def test_standardized_output(self):
-        np.random.seed(42)
-        X = pd.DataFrame({"x1": np.random.randn(50) * 100, "x2": np.random.randn(50) * 0.01})
-        y = np.random.randint(0, 2, 50)
-        _, X_standardized = train_logistic_regression(X, y)
-        # Standardized data should have mean ~0 and std ~1
-        assert abs(X_standardized[:, 0].mean()) < 0.5
-        assert abs(X_standardized[:, 1].mean()) < 0.5
 
 
 # =============================================================================
@@ -517,13 +358,17 @@ class TestCombinedScoreCV:
         return df
 
     def test_combined_score_on_noise_has_no_skill(self):
-        from src.metrics import compute_score_discriminance, train_logistic_regression
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.preprocessing import StandardScaler
+
+        from src.model.metrics import compute_score_discriminance
 
         df = self._noise_frame()
         cols = [c for c in df.columns if c != "bad"]
 
         # the OLD in-sample construction shows material (overfit) skill on noise
-        log_reg, X_std = train_logistic_regression(df[cols], df["bad"])
+        X_std = StandardScaler().fit_transform(df[cols])
+        log_reg = LogisticRegression().fit(X_std, df["bad"])
         in_sample = (log_reg.coef_[0] * X_std).sum(axis=1)
         gini_in, _, _, _ = compute_metrics(df["bad"], in_sample)
         assert gini_in > 0.30, "fixture sanity: in-sample fit must overfit the noise"
@@ -536,7 +381,7 @@ class TestCombinedScoreCV:
         )
 
     def test_combined_score_keeps_real_signal(self):
-        from src.metrics import combined_score_cv
+        from src.model.metrics import combined_score_cv
 
         rng = np.random.RandomState(1)
         n = 600
@@ -547,21 +392,44 @@ class TestCombinedScoreCV:
         gini, _, _, _ = compute_metrics(y, oof)
         assert gini > 0.4, "real signal must survive the out-of-fold construction"
 
-    def test_model_summary_uses_refit_bootstrap_for_combined(self):
-        from src.metrics import model_summary
 
-        df = self._noise_frame(n=120)
-        cols = [c for c in df.columns if c != "bad"][:2]
-        out = model_summary(
-            df,
-            "bad",
-            {"Raw": {"column": "x0", "negate": False}},
-            combined_columns={"Combined": cols},
-            plot=False,
-            n_iterations=50,
-        )
-        comb = out[out["Model"] == "Combined"].iloc[0]
-        # CI exists and is a sane interval around a ~no-skill score
-        lo, hi = comb["Gini CI"]
-        assert lo <= hi
-        assert lo < 0.25, "refit-OOB CI on noise should not sit at overfit levels"
+class TestDiscriminanceCounts:
+    def test_counts_reflect_valid_rows_not_full_population(self):
+        """A score that is NaN for some rows can't rank them, so its gini rests on the
+        valid subset. n_records/n_bads/bad_rate must count that subset, not the whole df."""
+        from src.model.metrics import compute_score_discriminance
+
+        rng = np.random.RandomState(5)
+        n = 400
+        df = pd.DataFrame({"s": rng.randn(n), "bad": (rng.uniform(size=n) < 0.3).astype(int)})
+        df.loc[:49, "s"] = np.nan  # 50 rows unscoreable
+        out = compute_score_discriminance(df, "bad", {"S": {"column": "s", "negate": False}})
+        row = out.loc[out["score"] == "S"].iloc[0]
+
+        valid = df["s"].notna()
+        assert row["n_records"] == int(valid.sum()) == n - 50
+        assert row["n_bads"] == int(df.loc[valid, "bad"].sum())
+        assert row["bad_rate"] == round(row["n_bads"] / row["n_records"], 4)
+
+    def test_full_population_counts_when_no_nan(self):
+        """The common path (no NaN scores) still reports the full population."""
+        from src.model.metrics import compute_score_discriminance
+
+        rng = np.random.RandomState(6)
+        n = 300
+        df = pd.DataFrame({"s": rng.randn(n), "bad": (rng.uniform(size=n) < 0.25).astype(int)})
+        out = compute_score_discriminance(df, "bad", {"S": {"column": "s", "negate": False}})
+        row = out.loc[out["score"] == "S"].iloc[0]
+        assert row["n_records"] == n
+        assert row["n_bads"] == int(df["bad"].sum())
+
+
+class TestBootstrapSkipWarning:
+    def test_warn_helper_runs_for_all_branches(self):
+        """Smoke-test the skip diagnostic: no-skip (quiet), moderate, and heavy skip."""
+        from src.model.metrics import _warn_if_many_bootstrap_skips
+
+        # Should not raise in any branch.
+        _warn_if_many_bootstrap_skips(n_kept=100, n_iterations=100, label="test")  # no skips
+        _warn_if_many_bootstrap_skips(n_kept=90, n_iterations=100, label="test")  # 10% -> info
+        _warn_if_many_bootstrap_skips(n_kept=30, n_iterations=100, label="test")  # 70% -> warning

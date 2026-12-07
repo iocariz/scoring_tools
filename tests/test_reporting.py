@@ -10,17 +10,20 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config import OutputPaths, PreprocessingSettings
-from src.reporting import (
+from src.core.config import OutputPaths, PreprocessingSettings
+from src.report.reporting import (
     ReportContext,
     ReportSection,
     _build_acceptance_matrices,
+    _build_acceptance_strip_1d,
     _build_cutoff_comparison_section,
     _build_cutoff_reference_table,
     _build_portfolio_metric_table,
     _build_portfolio_summary_sections,
     _build_scenario_kpi_table,
     _detect_variable_cols,
+    _feasibility_banner,
+    _portfolio_group_list,
     _read_cutoff_data,
     build_consolidated_report,
     build_segment_report,
@@ -710,6 +713,98 @@ class TestBuildAcceptanceMatrices:
         assert html is not None
         assert "m-ok" in html or "m-no" in html
 
+    def test_mixed_dimensionality_segments_both_render(self):
+        # A 2-var segment (income_bin NaN) consolidated with a 3-var segment. The old global
+        # slice-var groupby dropped the 2-var segment's NaN income_bin group -> it vanished.
+        # Per-segment vars now render each on its own dimensionality.
+        rows = []
+        for a in range(2):
+            for b in range(2):
+                rows.append(
+                    {"var_a": a, "var_b": b, "income_bin": None, "accepted": 1, "segment": "seg_2d", "scenario": "base"}
+                )
+        for a in range(2):
+            for b in range(2):
+                for inc in range(2):
+                    rows.append(
+                        {
+                            "var_a": a,
+                            "var_b": b,
+                            "income_bin": inc,
+                            "accepted": 0,
+                            "segment": "seg_3d",
+                            "scenario": "base",
+                        }
+                    )
+        df = pd.DataFrame(rows)
+        html = _build_acceptance_matrices(df, ["var_a", "var_b", "income_bin"])
+        assert html is not None
+        assert "seg_2d" in html  # the 2-var segment did NOT silently vanish
+        assert "seg_3d" in html
+        assert "income_bin=" in html  # 3-var slice label present for the 3-var segment
+
+
+class TestFeasibilityBanner:
+    def _csv(self, tmp_path, feasible_values):
+        p = tmp_path / "rp.csv"
+        pd.DataFrame(
+            {
+                "Metric": ["Actual", "Optimum selected"],
+                "Risk (%)": [1.0, 1.5],
+                "Feasible": feasible_values,
+            }
+        ).to_csv(p, index=False)
+        return p
+
+    def test_banner_when_infeasible(self, tmp_path):
+        p = self._csv(tmp_path, [False, False])
+        html = _feasibility_banner(p, "base")
+        assert "INFEASIBLE" in html
+        assert "optimum_risk" in html
+
+    def test_no_banner_when_feasible(self, tmp_path):
+        p = self._csv(tmp_path, [True, True])
+        assert _feasibility_banner(p, "base") == ""
+
+    def test_no_banner_when_column_absent(self, tmp_path):
+        p = tmp_path / "rp.csv"
+        pd.DataFrame({"Metric": ["Actual"], "Risk (%)": [1.0]}).to_csv(p, index=False)
+        assert _feasibility_banner(p, "base") == ""
+
+    def test_no_banner_when_file_missing(self, tmp_path):
+        assert _feasibility_banner(tmp_path / "nope.csv", "base") == ""
+
+
+class TestBuildAcceptanceStrip1D:
+    def test_three_state_no_crash_and_observed_denominator(self):
+        # A 1D strip with an unobserved (NaN) cell: must NOT crash (raw .sum() -> int(NaN)),
+        # render the NaN cell as m-na, and compute the rate over OBSERVED cells only.
+        df = pd.DataFrame(
+            {
+                "segment": ["seg_a"] * 4,
+                "octroi_bin": [0, 1, 2, 3],
+                # 2 accepted, 1 rejected, 1 unobserved -> 2/3 observed accepted = 67%
+                "accepted": [1.0, 1.0, 0.0, float("nan")],
+            }
+        )
+        html = _build_acceptance_strip_1d(df, "octroi_bin")
+        assert html is not None
+        assert "m-na" in html  # the NaN cell rendered as the three-state neutral class
+        assert "m-ok" in html and "m-no" in html
+        assert "2/3 bins accepted (67%)" in html  # denominator excludes the N/A cell
+
+    def test_all_observed_denominator_matches_total(self):
+        df = pd.DataFrame(
+            {
+                "segment": ["seg_a"] * 3,
+                "octroi_bin": [0, 1, 2],
+                "accepted": [1.0, 0.0, 1.0],
+            }
+        )
+        html = _build_acceptance_strip_1d(df, "octroi_bin")
+        assert "2/3 bins accepted (67%)" in html
+        assert "m-na" not in html
+
 
 # =============================================================================
 # Tests: _build_cutoff_comparison_section
@@ -941,3 +1036,31 @@ class TestBuildPortfolioSummarySections:
         assert "badge-pessimistic" in all_html
         assert "badge-base" in all_html
         assert "badge-optimistic" in all_html
+
+
+class TestPortfolioGroupList:
+    """#45: standalone segments must appear alongside supersegments, not vanish."""
+
+    def test_standalone_segments_listed_alongside_supersegments(self):
+        # A reporting supersegment (+ its member detail row) AND a standalone
+        # segment outside every supersegment, plus TOTAL.
+        df = pd.DataFrame(
+            {
+                "group": [
+                    "supersegment_ecom",
+                    "ecom/known",  # member detail row
+                    "segment_standalone_pl",  # standalone — must not be dropped
+                    "TOTAL",
+                ]
+            }
+        )
+        groups = _portfolio_group_list(df)
+        names = [g for g, _ in groups]
+        assert "supersegment_ecom" in names
+        assert "segment_standalone_pl" in names  # was dropped when any supersegment existed
+        assert names[-1] == "TOTAL"  # TOTAL stays last
+
+    def test_no_supersegments_lists_all_standalone(self):
+        df = pd.DataFrame({"group": ["segment_a", "segment_b", "TOTAL"]})
+        names = [g for g, _ in _portfolio_group_list(df)]
+        assert names == ["segment_a", "segment_b", "TOTAL"]

@@ -1,0 +1,13 @@
+{
+  "segment": "direct/pl/known/nopremium/c-d",
+  "scenario": "base",
+  "risk_pct": 1.093365,
+  "production_eur": 41037975.084873214,
+  "n_accepted_cells": 87,
+  "accepted_set_hash": "1d50891d802f48f1",
+  "data_sha256": "2b34fc49c99078db53e82ed2cca067811babb715da4d3c05d88f7a5838ab73bb",
+  "git_commit": "1da7dabd5f05bdeffeec1710e0b2ddf28118fe5a",
+  "config_hash": "5f2df6e39c1d",
+  "risk_indicator": "b2_ever_h6",
+  "hri_pct": 0.722545
+}

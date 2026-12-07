@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+from datetime import datetime
+from pathlib import Path
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -9,10 +11,11 @@ import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression, Ridge
 
-from src.persistence import (
+from src.model.persistence import (
     load_model_for_prediction,
     predict_on_new_data,
     save_model_with_metadata,
+    validate_reused_model_config,
 )
 
 # =============================================================================
@@ -110,6 +113,28 @@ class TestSaveModelWithMetadata:
         assert os.path.isfile(metadata_path), "metadata.json not found"
         assert os.path.isfile(features_path), "features.txt not found"
         assert os.path.isfile(summary_path), "model_summary.txt not found"
+
+    def test_same_second_saves_do_not_overwrite(
+        self, tmp_path, fitted_linear_model, sample_features, sample_metadata, monkeypatch
+    ):
+        """Two saves in the same wall-clock second must land in DISTINCT dirs — the first
+        model's .pkl must not be silently overwritten."""
+        import src.model.persistence as persistence_mod
+
+        class _FixedDatetime:
+            @staticmethod
+            def now():
+                return datetime(2026, 1, 2, 3, 4, 5)  # fixed to the same second
+
+        monkeypatch.setattr(persistence_mod, "datetime", _FixedDatetime)
+        model, X, y = fitted_linear_model
+        base = str(tmp_path / "models")
+        d1 = save_model_with_metadata(model=model, features=sample_features, metadata=sample_metadata, base_path=base)
+        d2 = save_model_with_metadata(model=model, features=sample_features, metadata=sample_metadata, base_path=base)
+
+        assert d1 != d2, "same-second save reused the directory (overwrite)"
+        assert Path(d1, "model.pkl").is_file()
+        assert Path(d2, "model.pkl").is_file()  # both models preserved
 
     def test_returns_string_path(self, tmp_path, fitted_linear_model, sample_features, sample_metadata):
         model, X, y = fitted_linear_model
@@ -276,6 +301,30 @@ class TestPredictOnNewData:
         predictions = predict_on_new_data(saved_model_path, new_data)
         assert len(predictions) == 2
 
+    def test_single_class_hurdle_predict_does_not_crash(self, tmp_path):
+        """A hurdle model whose classifier saw one class has a 1-column predict_proba.
+        The diagnostic log block used to index [:, 1] -> IndexError, aborting a valid
+        prediction run. It must now degrade gracefully and still return predictions."""
+        from sklearn.dummy import DummyClassifier
+
+        from src.model.estimators import HurdleRegressor
+
+        rng = np.random.RandomState(0)
+        X = pd.DataFrame({"f1": rng.randn(30), "f2": rng.randn(30)})
+        y = np.abs(rng.randn(30)) + 1.0  # ALL non-zero -> single-class binary target
+        # DummyClassifier tolerates a single-class fit (LogisticRegression does not), producing
+        # the 1-column predict_proba that used to crash the diagnostic block.
+        model = HurdleRegressor(classifier=DummyClassifier(strategy="most_frequent")).fit(X, y)
+        model_dir = save_model_with_metadata(
+            model=model,
+            features=["f1", "f2"],
+            metadata={"is_hurdle": True, "cv_mean_r2": 0.5},
+            base_path=str(tmp_path / "hmodels"),
+        )
+        new = pd.DataFrame({"f1": rng.randn(5), "f2": rng.randn(5)})
+        preds = predict_on_new_data(model_dir, new)  # must not raise
+        assert len(preds) == 5
+
 
 # =============================================================================
 # Metadata Integrity Tests
@@ -371,7 +420,7 @@ class TestPickleIntegrity:
 
     def test_load_refuses_without_sidecar(self, saved_model_path):
         """Deleting the sidecar makes load refuse the pickle."""
-        from src.persistence import ModelIntegrityError
+        from src.model.persistence import ModelIntegrityError
 
         sidecar = os.path.join(saved_model_path, "model.pkl.sha256")
         os.remove(sidecar)
@@ -380,7 +429,7 @@ class TestPickleIntegrity:
 
     def test_load_refuses_on_sha256_mismatch(self, saved_model_path):
         """Tampering with the pickle after signing makes load refuse it."""
-        from src.persistence import ModelIntegrityError
+        from src.model.persistence import ModelIntegrityError
 
         pkl = os.path.join(saved_model_path, "model.pkl")
         with open(pkl, "ab") as f:
@@ -390,7 +439,7 @@ class TestPickleIntegrity:
 
     def test_load_refuses_malformed_sidecar(self, saved_model_path):
         """A sidecar that is not a 64-char hex digest is rejected."""
-        from src.persistence import ModelIntegrityError
+        from src.model.persistence import ModelIntegrityError
 
         sidecar = os.path.join(saved_model_path, "model.pkl.sha256")
         with open(sidecar, "w") as f:
@@ -402,7 +451,7 @@ class TestPickleIntegrity:
         self, tmp_path, fitted_linear_model, sample_features, sample_metadata, monkeypatch
     ):
         """A model saved outside the trusted-roots allowlist cannot be loaded."""
-        from src.persistence import ModelIntegrityError
+        from src.model.persistence import ModelIntegrityError
 
         # Save into a directory that will NOT be in the allowlist below.
         untrusted_dir = tmp_path / "untrusted"
@@ -428,7 +477,7 @@ class TestPickleIntegrity:
         loads them from a segment's working directory. The default allowlist must
         cover that cross-directory access. Regression test for the post-R0
         allowlist fix."""
-        import src.persistence as persistence
+        import src.model.persistence as persistence
 
         model, _, _ = fitted_linear_model
 
@@ -463,3 +512,101 @@ class TestPickleIntegrity:
         loaded_model, metadata, features = load_model_for_prediction(model_dir)
         assert hasattr(loaded_model, "predict")
         assert features == sample_features
+
+
+# =============================================================================
+# #40 — reused-model config validation
+# =============================================================================
+
+
+def _settings_stub(multiplier=7.0, inf_vars=("a", "b"), edges=None):
+    from types import SimpleNamespace
+
+    edges = edges or {"a": [float("-inf"), 1.0, float("inf")], "b": [float("-inf"), 2.0, 5.0, float("inf")]}
+    bins = {v: SimpleNamespace(bin_edges=list(e)) for v, e in edges.items()}
+    return SimpleNamespace(segment_filter="seg", multiplier=multiplier, inference_variables=list(inf_vars), bins=bins)
+
+
+def _full_metadata(multiplier=7.0, model_variables=("a", "b"), edges=None):
+    edges = edges or {"a": [float("-inf"), 1.0, float("inf")], "b": [float("-inf"), 2.0, 5.0, float("inf")]}
+    return {"multiplier": multiplier, "model_variables": list(model_variables), "bin_edges": edges}
+
+
+class TestValidateReusedModelConfig:
+    def test_matching_config_passes(self):
+        validate_reused_model_config(_full_metadata(), _settings_stub())  # no raise
+
+    def test_multiplier_mismatch_raises(self):
+        with pytest.raises(ValueError, match="multiplier"):
+            validate_reused_model_config(_full_metadata(multiplier=10.0), _settings_stub(multiplier=7.0))
+
+    def test_inference_variables_mismatch_raises(self):
+        with pytest.raises(ValueError, match="inference variables"):
+            validate_reused_model_config(
+                _full_metadata(model_variables=("a", "c")), _settings_stub(inf_vars=("a", "b"))
+            )
+
+    def test_bin_edges_mismatch_raises(self):
+        meta = _full_metadata(
+            edges={"a": [float("-inf"), 999.0, float("inf")], "b": [float("-inf"), 2.0, 5.0, float("inf")]}
+        )
+        with pytest.raises(ValueError, match="bin_edges"):
+            validate_reused_model_config(meta, _settings_stub())
+
+    def test_old_model_without_bin_edges_warns_not_raises(self):
+        from io import StringIO
+
+        from loguru import logger
+
+        meta = {"multiplier": 7.0, "model_variables": ["a", "b"]}  # no bin_edges (old model)
+        buf = StringIO()
+        hid = logger.add(buf, format="{message}", level="WARNING")
+        try:
+            validate_reused_model_config(meta, _settings_stub())  # must NOT raise
+        finally:
+            logger.remove(hid)
+        assert "predates metadata capture" in buf.getvalue() and "bin_edges" in buf.getvalue()
+
+    def test_bin_edges_roundtrip_through_json_with_inf(self, tmp_path):
+        # json.dump writes inf as Infinity and reads it back as float('inf') → validation still exact.
+        meta = _full_metadata()
+        p = tmp_path / "metadata.json"
+        p.write_text(json.dumps(meta))
+        loaded = json.loads(p.read_text())
+        assert loaded["bin_edges"]["a"][0] == float("-inf")
+        validate_reused_model_config(loaded, _settings_stub())  # no raise after round-trip
+
+
+class TestBinSourceValidation:
+    """Audit F5: edges alone don't identify the grid — the raw source column behind
+    each bin variable is persisted and validated on model reuse."""
+
+    @staticmethod
+    def _with_sources(metadata=None, sources=None):
+        md = metadata or _full_metadata()
+        md["bin_sources"] = sources or {"a": "old_score", "b": "score_b"}
+        return md
+
+    @staticmethod
+    def _settings_with_sources(sources=None):
+        s = _settings_stub()
+        sources = sources or {"a": "old_score", "b": "score_b"}
+        for var, src in sources.items():
+            s.bins[var].source_col = src
+        return s
+
+    def test_matching_sources_pass(self):
+        validate_reused_model_config(self._with_sources(), self._settings_with_sources())  # no raise
+
+    def test_changed_source_raises(self):
+        changed = self._settings_with_sources({"a": "new_score", "b": "score_b"})
+        with pytest.raises(ValueError, match="bin source"):
+            validate_reused_model_config(self._with_sources(), changed)
+
+    def test_legacy_metadata_without_sources_warns_and_passes(self):
+        # pre-F5 models carry no bin_sources — warn-and-proceed, same as the bin_edges pin
+        validate_reused_model_config(_full_metadata(), self._settings_with_sources())
+
+    def test_settings_without_source_col_skip_the_check(self):
+        # SimpleNamespace bins lacking source_col (older call sites) must not crash
+        validate_reused_model_config(self._with_sources(), _settings_stub())
