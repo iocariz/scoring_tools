@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from loguru import logger
 
-from src.analysis.mr_pipeline import _reoptimize_mr_mask_after_recalibration
+from src.analysis.mr_pipeline import _rebase_mr_repesca_hri, _reoptimize_mr_mask_after_recalibration
 from src.core.config import PreprocessingSettings
 from src.optimize.optimization_utils import CellGrid
 
@@ -152,3 +152,36 @@ class TestB2RunUnchanged:
             7.0,
         )
         assert calls[0]["target_risk"] == pytest.approx(1.4)
+
+
+class TestRepescaOnTheMaturedBasis:
+    @staticmethod
+    def _cells(booked_den):
+        return pd.DataFrame({
+            "h_num_h6_boo": [1.0, 2.0], "h_den_h6_boo": booked_den, "oa_amt_h0_boo": [100.0, 100.0],
+            "h_num_h6_rep": [4.0, 8.0], "h_den_h6_rep": [100.0, 100.0], "oa_amt_h0_rep": [100.0, 100.0],
+            "h_num_h6": [5.0, 10.0], "h_den_h6": [150.0, 150.0],
+        })  # fmt: skip
+
+    def test_weight_follows_the_matured_share_and_the_rate_is_kept(self):
+        cells = self._cells([50.0, 50.0])  # half of the booked exposure has matured
+        out = _rebase_mr_repesca_hri(cells)
+        assert out["h_den_h6_rep"].tolist() == [50.0, 50.0]
+        assert (out["h_num_h6_rep"] / out["h_den_h6_rep"]).tolist() == (
+            cells["h_num_h6_rep"] / cells["h_den_h6_rep"]
+        ).tolist()
+        assert out["h_den_h6"].tolist() == [100.0, 100.0] and out["h_num_h6"].tolist() == [3.0, 6.0]
+        assert cells["h_den_h6_rep"].tolist() == [100.0, 100.0]  # the input is not modified
+
+    def test_fully_matured_cohort_is_untouched(self):
+        cells = self._cells([100.0, 100.0])
+        assert _rebase_mr_repesca_hri(cells) is cells
+
+    @pytest.mark.parametrize("drop", ["h_num_h6_rep", "h_den_h6_boo"])
+    def test_a_summary_without_the_pair_is_untouched(self, drop):
+        cells = self._cells([50.0, 50.0]).drop(columns=drop)
+        assert _rebase_mr_repesca_hri(cells) is cells
+
+    def test_no_modelled_hri_is_untouched(self):
+        cells = self._cells([50.0, 50.0]).assign(h_num_h6_rep=0.0, h_den_h6_rep=0.0)
+        assert _rebase_mr_repesca_hri(cells) is cells
