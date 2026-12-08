@@ -2244,6 +2244,7 @@ def _reoptimize_mr_mask_after_recalibration(
                 swapin_risk_multiplier=settings.multiplier,  # max_swapin_risk is a b2-unit cap
                 max_swapin_production_pct=settings.max_swapin_production_pct,
                 max_swapin_risk=settings.max_swapin_risk,
+                max_swapin_hri=settings.max_swapin_hri,
                 time_limit=settings.milp_time_limit,
                 monotonicity_relaxation_enabled=settings.monotonicity_relaxation_enabled,
                 monotonicity_uncertainty_min_exposure=settings.monotonicity_uncertainty_min_exposure,

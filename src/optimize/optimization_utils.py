@@ -571,6 +571,7 @@ def milp_solve_cutoffs(
     fixed_cells: dict[int, int] | None = None,
     max_swapin_production_pct: float | None = None,
     max_swapin_risk: float | None = None,
+    max_swapin_hri: float | None = None,
     time_limit: float = 30.0,
     monotonicity_relaxation_enabled: bool = False,
     monotonicity_uncertainty_min_exposure: float = 0.0,
@@ -591,8 +592,9 @@ def milp_solve_cutoffs(
         risk_num_col/risk_den_col: numerator/denominator columns of the TARGET
             indicator (defaults keep the classic b2 basis; risk_indicator='hri_h6'
             passes h_num_h6/h_den_h6 with multiplier=1.0). The optional swap-in
-            RISK cap below stays on the b2 basis regardless (max_swapin_risk is a
-            b2-unit config knob; out of scope to re-unit it).
+            RISK cap ``max_swapin_risk`` stays on the b2 basis regardless (a b2-unit
+            knob); ``max_swapin_hri`` is the same cap in HRI units, on the modelled
+            HRI of the rejected demand.
 
     Returns:
         Binary mask array (1=accept, 0=reject) for each cell, or None if infeasible.
@@ -668,6 +670,13 @@ def milp_solve_cutoffs(
         swapin_mult = multiplier if swapin_risk_multiplier is None else swapin_risk_multiplier
         swapin_risk_coeffs = swapin_mult * rep_t30 - (max_swapin_risk / 100.0) * rep_tamt
         extra_rows.append(sparse.csc_matrix(swapin_risk_coeffs.reshape(1, -1)))
+
+    # The same cap in HRI units (plain ratio, no multiplier), on the modelled HRI of the rejected
+    # demand — which only an HRI-optimised run carries.
+    if max_swapin_hri is not None and {"h_num_h6_rep", "h_den_h6_rep"} <= set(cell.columns):
+        rep_hnum = np.nan_to_num(cell["h_num_h6_rep"].values.astype(float))
+        rep_hden = np.nan_to_num(cell["h_den_h6_rep"].values.astype(float))
+        extra_rows.append(sparse.csc_matrix((rep_hnum - (max_swapin_hri / 100.0) * rep_hden).reshape(1, -1)))
 
     rows: list[sparse.csc_matrix] = [risk_row, denom_row] + extra_rows
 
@@ -894,7 +903,10 @@ def pareto_keep_indices(production) -> list[int]:
 
 
 def _warn_unenforceable_swapin_caps(
-    columns, max_swapin_production_pct: float | None, max_swapin_risk: float | None
+    columns,
+    max_swapin_production_pct: float | None,
+    max_swapin_risk: float | None,
+    max_swapin_hri: float | None = None,
 ) -> None:
     """Warn when a swap-in cap is configured but the repesca (``_rep``) columns needed to enforce
     it are absent from the grid. Otherwise the MILP/GA constraint is SILENTLY skipped at every
@@ -911,6 +923,11 @@ def _warn_unenforceable_swapin_caps(
             f"max_swapin_risk={max_swapin_risk} is set but the '_rep' risk columns are absent from the "
             "grid — the swap-in risk cap will NOT be enforced (no reject-inference data)."
         )
+    if max_swapin_hri is not None and not {"h_num_h6_rep", "h_den_h6_rep"} <= cols:
+        logger.warning(
+            f"max_swapin_hri={max_swapin_hri} is set but the rejected demand carries no modelled HRI — the "
+            "swap-in HRI cap will NOT be enforced (it needs an HRI-optimised run with reject inference)."
+        )
 
 
 def trace_pareto_frontier(
@@ -922,6 +939,7 @@ def trace_pareto_frontier(
     n_points: int = 50,
     max_swapin_production_pct: float | None = None,
     max_swapin_risk: float | None = None,
+    max_swapin_hri: float | None = None,
     multiplier_h3: float | None = None,
     milp_time_limit: float = 30.0,
     show_progress: bool = True,
@@ -969,7 +987,7 @@ def trace_pareto_frontier(
         return pd.DataFrame(), grid, []
 
     # One-time (per sweep) check — both the MILP and GA-fallback paths share this grid.
-    _warn_unenforceable_swapin_caps(grid.cell_data.columns, max_swapin_production_pct, max_swapin_risk)
+    _warn_unenforceable_swapin_caps(grid.cell_data.columns, max_swapin_production_pct, max_swapin_risk, max_swapin_hri)
 
     # Vacuous floor cells (absent from this cohort) are dropped; cells with REAL production
     # and no usable risk still fail below.
@@ -1034,6 +1052,7 @@ def trace_pareto_frontier(
             fixed_cells=fixed_cells,
             max_swapin_production_pct=max_swapin_production_pct,
             max_swapin_risk=max_swapin_risk,
+            max_swapin_hri=max_swapin_hri,
             time_limit=milp_time_limit,
             monotonicity_relaxation_enabled=monotonicity_relaxation_enabled,
             monotonicity_uncertainty_min_exposure=monotonicity_uncertainty_min_exposure,
@@ -1071,6 +1090,7 @@ def trace_pareto_frontier(
                     fixed_cells=fixed_cells,
                     max_swapin_production_pct=max_swapin_production_pct,
                     max_swapin_risk=max_swapin_risk,
+                    max_swapin_hri=max_swapin_hri,
                     time_limit=milp_time_limit,
                     monotonicity_relaxation_enabled=monotonicity_relaxation_enabled,
                     monotonicity_uncertainty_min_exposure=monotonicity_uncertainty_min_exposure,
@@ -1108,7 +1128,7 @@ def trace_pareto_frontier(
                 kpis_all = evaluate_solution(all_mask, grid, indicators, multiplier, multiplier_h3=multiplier_h3)
                 solutions.append(kpis_all)
                 all_masks.append(all_mask)
-                if max_swapin_production_pct is not None or max_swapin_risk is not None:
+                if any(cap is not None for cap in (max_swapin_production_pct, max_swapin_risk, max_swapin_hri)):
                     logger.warning(
                         "Last-resort floor/upper-bound solutions honor the cell pins but NOT the "
                         "swap-in caps (max_swapin_*) — no fully-feasible solution exists; verify "
@@ -1193,6 +1213,7 @@ def trace_pareto_frontier(
                 fixed_cells=fixed_cells,
                 max_swapin_production_pct=max_swapin_production_pct,
                 max_swapin_risk=max_swapin_risk,
+                max_swapin_hri=max_swapin_hri,
                 time_limit=milp_time_limit,
                 monotonicity_relaxation_enabled=monotonicity_relaxation_enabled,
                 monotonicity_uncertainty_min_exposure=monotonicity_uncertainty_min_exposure,

@@ -87,6 +87,7 @@ class TestHriRun:
         )
         assert all(k["target_risk"] == pytest.approx(0.6) for k in calls)
         assert all(k["swapin_risk_multiplier"] == 7.0 for k in calls)  # the b2 cap keeps its b2 units
+        assert all("max_swapin_hri" in k for k in calls)  # the HRI-unit cap reaches the MR solve too
 
     def test_target_falls_back_to_the_configured_hri(self, monkeypatch, main_policy):
         grid, mask, _ = main_policy
