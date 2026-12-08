@@ -2077,7 +2077,9 @@ def _recalibrate_mr_repesca(
     return data_summary_desagregado_mr, recalibration_applied
 
 
-def _mr_fixed_cells(main_fixed_cells, main_grid, mr_grid, remap) -> dict[int, int]:
+def _mr_fixed_cells(
+    main_fixed_cells, main_grid, mr_grid, remap, num_col: str = "todu_30ever_h6", den_col: str = "todu_amt_pile_h6"
+) -> dict[int, int]:
     """The main solve's pins on the MR grid, minus must-accept pins the MR data cannot support.
 
     The MILP refuses a must-accept cell without usable risk evidence (it returns no solution and
@@ -2087,7 +2089,7 @@ def _mr_fixed_cells(main_fixed_cells, main_grid, mr_grid, remap) -> dict[int, in
     if not main_fixed_cells or main_grid is None:
         return {}
     remapped, n_missing = remap(main_fixed_cells, main_grid, mr_grid)
-    usable = mr_grid.usable_risk_mask("todu_30ever_h6", "todu_amt_pile_h6")
+    usable = mr_grid.usable_risk_mask(num_col, den_col)
     unsupported = [idx for idx, value in remapped.items() if value == 1 and not usable[idx]]
     for idx in unsupported:
         del remapped[idx]
@@ -2106,6 +2108,48 @@ def _mr_fixed_cells(main_fixed_cells, main_grid, mr_grid, remap) -> dict[int, in
             "are not forced — the MR mask may not contain the full floor of the main policy."
         )
     return remapped
+
+
+def _rebase_mr_repesca_hri(data_summary_desagregado_mr: pd.DataFrame) -> pd.DataFrame:
+    """Put the modelled HRI of the rejected demand on the booked MR loans' exposure basis.
+
+    The booked HRI of the MR cohort is what has MATURED: its exposure per euro of production is a
+    fraction of a full-horizon one. The exposure model gives the rejected demand a full-horizon
+    exposure, so in the blended HRI — and in a re-optimisation on it — the modelled part weighed
+    more against the booked part than it does in the main period (1.7x on the 2026-12 extract).
+    Numerator and exposure of the rejected demand are scaled by the same factor: its HRI rate is
+    unchanged, only its weight. Nothing is done when there is no modelled HRI (a b2 run) or the
+    booked exposure per euro is not lower. Returns a copy.
+    """
+    cols = {"h_num_h6_boo", "h_den_h6_boo", "h_num_h6_rep", "h_den_h6_rep", "oa_amt_h0_boo", "oa_amt_h0_rep"}
+    if not cols <= set(data_summary_desagregado_mr.columns):
+        return data_summary_desagregado_mr
+    total = data_summary_desagregado_mr[sorted(cols)].apply(pd.to_numeric, errors="coerce").fillna(0).sum()
+    if min(total["h_den_h6_boo"], total["h_den_h6_rep"], total["oa_amt_h0_boo"], total["oa_amt_h0_rep"]) <= 0:
+        return data_summary_desagregado_mr
+    booked_per_euro = total["h_den_h6_boo"] / total["oa_amt_h0_boo"]
+    modelled_per_euro = total["h_den_h6_rep"] / total["oa_amt_h0_rep"]
+    factor = float(booked_per_euro / modelled_per_euro)
+    if not np.isfinite(factor) or factor >= 1.0:
+        return data_summary_desagregado_mr
+    out = data_summary_desagregado_mr.copy()
+    for name in ("h_num_h6", "h_den_h6"):
+        out[f"{name}_rep"] = pd.to_numeric(out[f"{name}_rep"], errors="coerce") * factor
+        if name in out.columns:
+            out[name] = pd.to_numeric(out[f"{name}_boo"], errors="coerce").fillna(0) + out[f"{name}_rep"].fillna(0)
+    logger.info(
+        f"MR HRI: the modelled exposure of the rejected demand is scaled by {factor:.2f} to the matured basis of "
+        "the booked MR loans (its HRI rate is unchanged)."
+    )
+    return out
+
+
+def _mr_surface_carries(data_summary_desagregado_mr: pd.DataFrame, indicator) -> bool:
+    """Whether the MR cell summary has exposure of *indicator* to solve on."""
+    den = indicator.den_col
+    if indicator.num_col not in data_summary_desagregado_mr.columns or den not in data_summary_desagregado_mr.columns:
+        return False
+    return float(pd.to_numeric(data_summary_desagregado_mr[den], errors="coerce").fillna(0).sum()) > 0
 
 
 def _reoptimize_mr_mask_after_recalibration(
@@ -2138,24 +2182,31 @@ def _reoptimize_mr_mask_after_recalibration(
     # correctly on the recalibrated MR surface without a re-solve or remap.
     # ------------------------------------------------------------------
     use_fixed = bool(settings.fixed_cutoffs)
-    hri_target = getattr(settings, "risk_indicator", "b2_ever_h6") == "hri_h6"
-    if hri_target and settings.mr_reoptimize_cutoffs and not use_fixed:
-        # The MR recalibration + re-optimization machinery (tiered reconstruction,
-        # H3→H6 extrapolation, MILP on the recalibrated surface) operates on the b2
-        # basis — re-optimizing there would drift the mask on the WRONG indicator.
-        # HRI-target runs therefore keep the frozen main mask in MR (the honest
-        # "how does my chosen policy do on the newer cohort" basis, same as M4);
-        # realized HRI is still reported via the phase-1 columns.
+    indicator = settings.selected_indicator
+    on_b2 = indicator.key == "b2_ever_h6"
+    reoptimize = settings.mr_reoptimize_cutoffs and not use_fixed
+    if (
+        reoptimize
+        and not on_b2
+        and not settings.baseline_mode
+        and not _mr_surface_carries(data_summary_desagregado_mr, indicator)
+    ):
+        # Nothing to solve on: no matured outcome of the selected indicator in the MR cohort.
         logger.warning(
-            "risk_indicator='hri_h6': MR re-optimization is b2-based and is DISABLED for this run — "
-            "the MR period keeps the frozen main mask (mr_reoptimize_cutoffs ignored)."
+            f"risk_indicator='{indicator.key}': the MR cohort has no matured {indicator.key} exposure — the MR "
+            "period keeps the frozen main mask (mr_reoptimize_cutoffs ignored)."
         )
-    reoptimize = settings.mr_reoptimize_cutoffs and not use_fixed and not hri_target
-    if recalibration_applied and not settings.baseline_mode and not reoptimize:
+        reoptimize = False
+    # b2: the mask is re-solved because the repesca risk was just recalibrated to the MR level.
+    # Another indicator: the MR surface of that indicator is what the cohort realised (matured
+    # loans only — no H3→H6 extrapolation, no recalibration of the modelled repesca), and the main
+    # mask was never solved on it, so the re-solve is due whenever re-optimisation is on.
+    solve_due = (recalibration_applied or (not on_b2 and reoptimize)) and not settings.baseline_mode
+    if solve_due and not reoptimize:
         reason = (
             "fixed_cutoffs"
             if use_fixed
-            else ("risk_indicator='hri_h6'" if hri_target else "mr_reoptimize_cutoffs=False")
+            else ("mr_reoptimize_cutoffs=False" if not settings.mr_reoptimize_cutoffs else f"no MR {indicator.key}")
         )
         logger.info(
             f"MR cutoffs frozen ({reason}): keeping the main acceptance mask "
@@ -2164,30 +2215,33 @@ def _reoptimize_mr_mask_after_recalibration(
         return mask, grid, optimal_solution_df
 
     # ------------------------------------------------------------------
-    # Consistency fix (High severity):
-    # decisions/mask were optimized on the pre-recalibrated MR risk surface
-    # but we report metrics after scaling repesca risk to MR hybrid rates.
-    # Re-optimize the mask on the post-recalibration MR risk surface so
-    # reported metrics are consistent with the cutoffs used.
+    # Re-optimize the mask on the MR surface of the SELECTED indicator, at the level the main
+    # policy reached, so the reported MR metrics are consistent with the cutoffs used.
     # ------------------------------------------------------------------
-    if recalibration_applied and not settings.baseline_mode:
+    if solve_due:
         try:
             from src.optimize.optimization_utils import CellGrid, milp_solve_cutoffs, remap_fixed_cells
 
-            target_risk = settings.optimum_risk
+            target_risk = settings.selected_target
             if (
                 optimal_solution_df is not None
                 and not optimal_solution_df.empty
-                and "b2_ever_h6" in optimal_solution_df.columns
+                and indicator.key in optimal_solution_df.columns
+                and pd.notna(optimal_solution_df[indicator.key].iloc[0])
             ):
-                target_risk = float(optimal_solution_df["b2_ever_h6"].iloc[0])
+                target_risk = float(optimal_solution_df[indicator.key].iloc[0])
 
             mr_grid = CellGrid.from_summary(data_summary_desagregado_mr, settings.variables)
-            mr_fixed_cells = _mr_fixed_cells(main_fixed_cells, grid, mr_grid, remap_fixed_cells)
+            mr_fixed_cells = _mr_fixed_cells(
+                main_fixed_cells, grid, mr_grid, remap_fixed_cells, indicator.num_col, indicator.den_col
+            )
             solve_kwargs = dict(
                 target_risk=target_risk,
                 inv_vars=settings.inv_vars,
-                multiplier=settings.multiplier,
+                multiplier=indicator.multiplier(settings),
+                risk_num_col=indicator.num_col,
+                risk_den_col=indicator.den_col,
+                swapin_risk_multiplier=settings.multiplier,  # max_swapin_risk is a b2-unit cap
                 max_swapin_production_pct=settings.max_swapin_production_pct,
                 max_swapin_risk=settings.max_swapin_risk,
                 max_swapin_hri=settings.max_swapin_hri,
@@ -2212,8 +2266,8 @@ def _reoptimize_mr_mask_after_recalibration(
 
             if new_mask is not None:
                 logger.info(
-                    "MR consistency fix: re-optimized acceptance mask after repesca recalibration "
-                    f"(target_risk={target_risk:.3f}%)."
+                    f"MR consistency fix: re-optimized acceptance mask on the MR {indicator.key} surface "
+                    f"(target={target_risk:.3f}%)."
                 )
                 mask = new_mask
                 grid = mr_grid
@@ -2221,7 +2275,8 @@ def _reoptimize_mr_mask_after_recalibration(
                 optimal_solution_df = pd.DataFrame({"sol_fac": [0]})
             else:
                 logger.warning(
-                    "MR consistency fix: re-optimization after recalibration infeasible; keeping passed mask/grid."
+                    f"MR consistency fix: re-optimization on the MR {indicator.key} surface infeasible; "
+                    "keeping passed mask/grid."
                 )
         except Exception as e:
             logger.warning(f"MR consistency fix failed (non-blocking). Keeping passed mask/grid. Error: {e}")
@@ -2922,6 +2977,8 @@ def process_mr_period(
             per_bin_stress=None,
             per_bin_tasa_fin=per_bin_tasa_fin,
         )
+
+        data_summary_desagregado_mr = _rebase_mr_repesca_hri(data_summary_desagregado_mr)
 
         # --- Recalibrate repesca risk + re-optimize mask + log diagnostic ---
         data_summary_desagregado_mr, recalibration_applied = _recalibrate_mr_repesca(
