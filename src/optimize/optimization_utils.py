@@ -26,18 +26,12 @@ from src.core.utils import calculate_b2_ever_h6
 
 
 def _progress_iter(iterable, *, desc: str, enabled: bool = True, total: int | None = None):
-    """Wrap an iterable with a tqdm progress bar when available and *enabled*.
-
-    Returns the iterable unchanged when *enabled* is False or tqdm is not installed.
-    """
+    """Iterate under a progress bar of the run's console when *enabled* (see :mod:`src.core.progress`)."""
     if not enabled:
         return iterable
-    try:
-        from tqdm.auto import tqdm
+    from src.core.progress import track
 
-        return tqdm(iterable, desc=desc, total=total, leave=False)
-    except Exception:
-        return iterable
+    return track(iterable, desc, total)
 
 
 @dataclass

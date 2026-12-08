@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from src.core.console import warn_once
 from src.core.constants import Columns, StatusName, Suffixes
 
 RISK_NUM = "todu_30ever_h6"
@@ -172,9 +173,10 @@ def shrink_booked_summary(
     model_variables = risk_inference.get("model_variables") or variables
     blind_to = [v for v in variables if v not in model_variables]
     if blind_to:
-        logger.warning(
+        warn_once(
+            f"shrinkage-blind:{blind_to}",
             f"Booked risk shrinkage: the risk model does not use {blind_to}, so the prior is the same across "
-            "those bins and thin cells lose part of that structure."
+            "those bins and thin cells lose part of that structure.",
         )
     model_rate = _model_rates(booked_summary, risk_inference, variables)
     result = shrink_booked_cell_risk(booked_summary, loans, model_rate, prior_strength)

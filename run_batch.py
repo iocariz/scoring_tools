@@ -29,7 +29,7 @@ from pathlib import Path
 from loguru import logger
 
 from src.core.config import OutputPaths
-from src.core.console import configure_console, quiet_console
+from src.core.console import configure_console, quiet_console, reset_warned
 from src.core.utils import resolve_modelling_supersegment, resolve_reporting_supersegment
 from src.data.bin_learning import learn_global_bin_edges, learn_supersegment_bin_edges
 from src.data.data_manager import load_configured_data
@@ -410,6 +410,7 @@ def main():
 def _run_batch(args: argparse.Namespace) -> int:
     """Everything after argument parsing; returns the process exit code."""
     configure_console(DEFAULT_CONSOLE_LEVEL)
+    reset_warned()  # warnings shown once per batch start afresh
 
     # Setup global log file if requested
     global_sink_id = None

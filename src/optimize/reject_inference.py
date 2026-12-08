@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from src.core.console import warn_once
 from src.core.constants import RejectReason, StatusName
 
 #: Lower clamp on the effective acceptance rate, shared by the runtime parceling
@@ -376,17 +377,19 @@ def compute_acceptance_rates(
     if n_other_rejected > 0:
         other_pct = n_other_rejected / n_total_demand * 100
         other_of_rejected_pct = n_other_rejected / max(n_total_rejected, 1) * 100
-        log_fn = logger.warning if other_pct > 5.0 else logger.info
-        log_fn(
+        # By design, so INFO: one line with the share. The advice for a large share is the same
+        # for every segment and period of a run, so it is a warning once.
+        logger.info(
             f"Acceptance rates exclude {n_other_rejected:,} non-score rejections "
             f"({other_pct:.1f}% of demand, {other_of_rejected_pct:.1f}% of all rejections) "
             f"by design (not swap-in candidates)."
         )
         if other_pct > 10.0:
-            logger.warning(
-                "Non-score rejections exceed 10% of demand. If bin-level acceptance rates "
-                "look noisy, rely on Bayesian smoothing / min-obs rather than including "
-                "non-score rejections."
+            warn_once(
+                "non-score-rejections-over-10pct",
+                f"Non-score rejections are {other_pct:.0f}% of demand (over 10%) and are excluded from the "
+                "acceptance rates by design. If bin-level rates look noisy, rely on Bayesian smoothing / "
+                "min-obs rather than including them. Shares of the other segments at INFO.",
             )
 
     logger.debug(

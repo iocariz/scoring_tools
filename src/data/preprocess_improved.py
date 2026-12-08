@@ -13,6 +13,7 @@ import pandas as pd
 from loguru import logger
 from sklearn.metrics import roc_auc_score
 
+from src.core.console import warn_once
 from src.core.constants import (
     DEFAULT_RANDOM_STATE,
     OPTIONAL_INDICATOR_COLUMNS,
@@ -47,7 +48,11 @@ def log_dataframe_stats(df: pd.DataFrame, name: str) -> None:
         missing_per_col = df.isna().sum()
         missing_cols = missing_per_col[missing_per_col > 0]
         worst = ", ".join(f"{col} {n / len(df):.0%}" for col, n in missing_cols.nlargest(3).items())
-        logger.warning(f"{name}: {len(missing_cols)} columns with missing values (most: {worst})")
+        # Once per set of columns: the segments of a batch share them.
+        warn_once(
+            f"missing-values:{name}:{','.join(sorted(map(str, missing_cols.index)))}",
+            f"{name}: {len(missing_cols)} columns with missing values (most: {worst})",
+        )
         logger.debug(f"{name} columns with missing values:\n{missing_cols}")
 
     # Memory usage
@@ -461,11 +466,13 @@ def _apply_binning_from_config(
             counts = summary["count"].to_numpy(dtype=float)
             if counts.min() > 0 and counts.max() / counts.min() > 1.5:
                 shares = ", ".join(f"{c / counts.sum():.0%}" for c in counts)
-                logger.warning(
+                # Once per variable: every segment of a batch is cut with the same edges.
+                warn_once(
+                    f"unequal-quantile-bins:{bc.output_col}",
                     f"{bc.output_col}: quantile bins are materially unequal (shares {shares}; "
                     f"max/min={counts.max() / counts.min():.2f}) — a mass point at a split value + the "
                     f"right-closed cut prevents an equal-count split. The value cutpoint is kept "
-                    f"(reproducible/implementable); raise max_bins or set explicit bin_edges to rebalance."
+                    f"(reproducible/implementable); raise max_bins or set explicit bin_edges to rebalance.",
                 )
 
     elapsed_time = time.time() - start_time

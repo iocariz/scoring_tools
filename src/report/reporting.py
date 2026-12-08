@@ -179,7 +179,7 @@ def _build_cutoff_reference_table(csv_path: str | Path, max_rows: int = 200) -> 
         return _build_cutoff_reference_grids(df, bin_cols, ci_pairs)
 
     if len(df) > max_rows:
-        logger.warning(
+        logger.debug(
             f"Cutoff reference table truncated: showing {max_rows} of {len(df)} rows "
             f"({len(df) - max_rows} dropped). Display cap on the N>=3-var listing, not a "
             f"change to the optimization."

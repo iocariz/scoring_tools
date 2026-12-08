@@ -91,7 +91,8 @@ class DataQualityReport:
         filtering. todo #61.)
 
         Failures → logger.error, warnings → logger.warning, passes →
-        logger.info, so operators can filter by severity downstream.
+        logger.info, so operators can filter by severity downstream. A check is ONE line at its
+        level; its per-column details go to DEBUG.
         """
         logger.info("\n" + "=" * 60)
         logger.info("DATA QUALITY REPORT")
@@ -106,12 +107,12 @@ class DataQualityReport:
         for status, label, emit in status_levels:
             checks = [c for c in self.checks if c.status == status]
             if checks:
-                emit(f"\n{label}:")
+                logger.info(f"\n{label}:")
                 for check in checks:
                     emit(f"  {check}")
                     if check.details:
                         for key, value in check.details.items():
-                            emit(f"    - {key}: {value}")
+                            logger.debug(f"    - {key}: {value}")
 
         logger.info("\n" + "-" * 60)
         logger.info(self.summary())

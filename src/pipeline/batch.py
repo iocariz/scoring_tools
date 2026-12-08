@@ -12,9 +12,10 @@ from typing import Any
 
 import pandas as pd
 from loguru import logger
-from tqdm import tqdm
 
 from src.core.config import OutputPaths
+from src.core.console import full_console
+from src.core.progress import progress_bar, track
 from src.core.utils import resolve_modelling_supersegment
 from src.model.persistence import has_hri_pair
 from src.pipeline.batch_config import (
@@ -378,16 +379,7 @@ def run_segments_sequential(
             print("PHASE 1: Training Supersegment Models")
             print(f"{'=' * 60}")
 
-            ss_progress = tqdm(
-                used_supersegments,
-                desc="Supersegments",
-                unit="model",
-                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
-            )
-
-            for ss_name in ss_progress:
-                ss_progress.set_postfix_str(ss_name)
-
+            for ss_name in track(used_supersegments, "Supersegment models", transient=False):
                 needs_hri_pair = supersegment_needs_hri_pair(ss_name, segments, base_config)
 
                 # Check for existing model if reuse_models is enabled
@@ -400,19 +392,20 @@ def run_segments_sequential(
 
                 # Train new model
                 logger.info(f"Training supersegment model: {ss_name}")
-                model_path = run_supersegment_training(
-                    supersegment_name=ss_name,
-                    supersegment_config=supersegments[ss_name],
-                    base_config=base_config,
-                    output_base=output_base,
-                    skip_dq_checks=skip_dq_checks,
-                    allow_dq_warnings=allow_dq_warnings,
-                    preloaded_data=preloaded_data,
-                    global_bin_edges=global_bin_edges,
-                    run_id=run_id,
-                    run_ts_iso=run_ts_iso,
-                    train_hri_pair=needs_hri_pair,
-                )
+                with full_console():  # the training log stays on the console in a quiet batch
+                    model_path = run_supersegment_training(
+                        supersegment_name=ss_name,
+                        supersegment_config=supersegments[ss_name],
+                        base_config=base_config,
+                        output_base=output_base,
+                        skip_dq_checks=skip_dq_checks,
+                        allow_dq_warnings=allow_dq_warnings,
+                        preloaded_data=preloaded_data,
+                        global_bin_edges=global_bin_edges,
+                        run_id=run_id,
+                        run_ts_iso=run_ts_iso,
+                        train_hri_pair=needs_hri_pair,
+                    )
 
                 if model_path:
                     supersegment_models[ss_name] = model_path
@@ -460,105 +453,103 @@ def run_segments_sequential(
         print(f"PHASE 2: Running Segment Optimizations ({direction})")
         print(f"{'=' * 60}")
 
-        seg_progress = tqdm(
-            segments_to_run,
-            desc="Segments",
-            unit="segment",
-            bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
-        )
+        with progress_bar("Segments", len(segments_to_run)) as seg_progress:
+            for segment_name, segment_config in segments_to_run:
+                seg_progress.note(segment_name)
 
-        for segment_name, segment_config in seg_progress:
-            seg_progress.set_postfix_str(segment_name)
+                # Check if this segment uses a modelling supersegment model
+                modelling_ss = resolve_modelling_supersegment(segment_config)
+                model_path = None
+                if modelling_ss and modelling_ss in supersegment_models:
+                    model_path = supersegment_models[modelling_ss]
+                    logger.info(f"Using supersegment model: {modelling_ss}")
 
-            # Check if this segment uses a modelling supersegment model
-            modelling_ss = resolve_modelling_supersegment(segment_config)
-            model_path = None
-            if modelling_ss and modelling_ss in supersegment_models:
-                model_path = supersegment_models[modelling_ss]
-                logger.info(f"Using supersegment model: {modelling_ss}")
-
-            # Resolve floor_cells_path based on ordering mode
-            floor_cells_path = None
-            if is_top_down:
-                # Top-down: constraint comes from the LESS restrictive segment
-                # (the segment that lists us as its cutoff_floor_segment).
-                # If multiple segments depend on us, use the first one in
-                # execution order (already processed, most restrictive ceiling).
-                dep_list = reverse_deps.get(segment_name, [])
-                if len(dep_list) > 1:
-                    logger.warning(
-                        f"[{segment_name}] Multiple segments depend on this segment "
-                        f"as cutoff_floor_segment: {dep_list}. Using '{dep_list[0]}' as "
-                        f"ceiling constraint source."
-                    )
-                constraint_source = dep_list[0] if dep_list else None
-            else:
-                # Bottom-up: constraint comes from the MORE restrictive segment
-                constraint_source = segment_config.get("cutoff_floor_segment")
-
-            if constraint_source:
-                # Skip segment if its constraint source failed
-                if constraint_source in results and not results[constraint_source]:
-                    logger.error(f"[{segment_name}] Skipping: constraint source '{constraint_source}' failed")
-                    results[segment_name] = False
-                    seg_progress.set_postfix_str(f"{segment_name} ✗ (dep failed)", refresh=True)
-                    continue
-
-                # #61: the source did not run in this batch — its accepted_cells
-                # are from a PRIOR run and may be incoherent with the current
-                # data/config/code, silently breaking the nested-mask guarantee.
-                # Warn loudly but proceed (don't block legitimate incremental
-                # re-runs); the file-missing case still hard-fails below (#36).
-                if constraint_source not in results:
-                    logger.warning(
-                        f"[{segment_name}] Constraint source '{constraint_source}' did not run in this batch — "
-                        f"using its accepted_cells from a PRIOR run (potential staleness). Re-run "
-                        f"'{constraint_source}' in the same batch to guarantee a consistent nested mask."
-                    )
-
-                floor_path = Path(output_base) / constraint_source / "data" / "accepted_cells_base.csv"
-                if floor_path.exists():
-                    floor_cells_path = str(floor_path.resolve())
-                    logger.info(f"[{segment_name}] Using {direction} constraint from segment '{constraint_source}'")
+                # Resolve floor_cells_path based on ordering mode
+                floor_cells_path = None
+                if is_top_down:
+                    # Top-down: constraint comes from the LESS restrictive segment
+                    # (the segment that lists us as its cutoff_floor_segment).
+                    # If multiple segments depend on us, use the first one in
+                    # execution order (already processed, most restrictive ceiling).
+                    dep_list = reverse_deps.get(segment_name, [])
+                    if len(dep_list) > 1:
+                        logger.warning(
+                            f"[{segment_name}] Multiple segments depend on this segment "
+                            f"as cutoff_floor_segment: {dep_list}. Using '{dep_list[0]}' as "
+                            f"ceiling constraint source."
+                        )
+                    constraint_source = dep_list[0] if dep_list else None
                 else:
-                    # Audit #36: running unconstrained would silently break the
-                    # nested-mask guarantee (mask_dependent ⊆ mask_source) —
-                    # fail the segment instead of degrading.
-                    logger.error(
-                        f"[{segment_name}] Constraint source '{constraint_source}' accepted cells "
-                        f"file not found: {floor_path}. Refusing to run UNCONSTRAINED — the nested "
-                        "cutoff ordering would be silently violated. Re-run the source segment first."
-                    )
-                    results[segment_name] = False
-                    seg_progress.set_postfix_str(f"{segment_name} ✗ (no constraint artifact)", refresh=True)
-                    continue
+                    # Bottom-up: constraint comes from the MORE restrictive segment
+                    constraint_source = segment_config.get("cutoff_floor_segment")
 
-            success = run_segment_pipeline(
-                segment_name,
-                segment_config,
-                base_config,
-                output_base,
-                model_path=model_path,
-                skip_dq_checks=skip_dq_checks,
-                allow_dq_warnings=allow_dq_warnings,
-                preloaded_data=preloaded_data,
-                training_only=training_only,
-                baseline_mode=baseline_mode,
-                base_scenario_only=base_scenario_only,
-                global_bin_edges=global_bin_edges,
-                supersegment_bin_edges=supersegment_bin_edges,
-                floor_cells_path=floor_cells_path,
-                floor_cells_mode=floor_cells_mode,
-                run_id=run_id,
-                run_ts_iso=run_ts_iso,
-            )
-            results[segment_name] = success
+                if constraint_source:
+                    # Skip segment if its constraint source failed
+                    if constraint_source in results and not results[constraint_source]:
+                        logger.error(f"[{segment_name}] Skipping: constraint source '{constraint_source}' failed")
+                        results[segment_name] = False
+                        seg_progress.note(f"{segment_name} ✗ (dep failed)")
+                        seg_progress.advance()
+                        continue
 
-            # Update progress bar color based on result
-            if success:
-                seg_progress.set_postfix_str(f"{segment_name} ✓", refresh=True)
-            else:
-                seg_progress.set_postfix_str(f"{segment_name} ✗", refresh=True)
+                    # #61: the source did not run in this batch — its accepted_cells
+                    # are from a PRIOR run and may be incoherent with the current
+                    # data/config/code, silently breaking the nested-mask guarantee.
+                    # Warn loudly but proceed (don't block legitimate incremental
+                    # re-runs); the file-missing case still hard-fails below (#36).
+                    if constraint_source not in results:
+                        logger.warning(
+                            f"[{segment_name}] Constraint source '{constraint_source}' did not run in this batch — "
+                            f"using its accepted_cells from a PRIOR run (potential staleness). Re-run "
+                            f"'{constraint_source}' in the same batch to guarantee a consistent nested mask."
+                        )
+
+                    floor_path = Path(output_base) / constraint_source / "data" / "accepted_cells_base.csv"
+                    if floor_path.exists():
+                        floor_cells_path = str(floor_path.resolve())
+                        logger.info(f"[{segment_name}] Using {direction} constraint from segment '{constraint_source}'")
+                    else:
+                        # Audit #36: running unconstrained would silently break the
+                        # nested-mask guarantee (mask_dependent ⊆ mask_source) —
+                        # fail the segment instead of degrading.
+                        logger.error(
+                            f"[{segment_name}] Constraint source '{constraint_source}' accepted cells "
+                            f"file not found: {floor_path}. Refusing to run UNCONSTRAINED — the nested "
+                            "cutoff ordering would be silently violated. Re-run the source segment first."
+                        )
+                        results[segment_name] = False
+                        seg_progress.note(f"{segment_name} ✗ (no constraint artifact)")
+                        seg_progress.advance()
+                        continue
+
+                success = run_segment_pipeline(
+                    segment_name,
+                    segment_config,
+                    base_config,
+                    output_base,
+                    model_path=model_path,
+                    skip_dq_checks=skip_dq_checks,
+                    allow_dq_warnings=allow_dq_warnings,
+                    preloaded_data=preloaded_data,
+                    training_only=training_only,
+                    baseline_mode=baseline_mode,
+                    base_scenario_only=base_scenario_only,
+                    global_bin_edges=global_bin_edges,
+                    supersegment_bin_edges=supersegment_bin_edges,
+                    floor_cells_path=floor_cells_path,
+                    floor_cells_mode=floor_cells_mode,
+                    run_id=run_id,
+                    run_ts_iso=run_ts_iso,
+                )
+                results[segment_name] = success
+
+                # Update progress bar color based on result
+                if success:
+                    seg_progress.note(f"{segment_name} ✓")
+                    seg_progress.advance()
+                else:
+                    seg_progress.note(f"{segment_name} ✗")
+                    seg_progress.advance()
 
     return results
 
@@ -622,16 +613,7 @@ def run_segments_parallel(
             print("PHASE 1: Training Supersegment Models (sequential)")
             print(f"{'=' * 60}")
 
-            ss_progress = tqdm(
-                used_supersegments,
-                desc="Supersegments",
-                unit="model",
-                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
-            )
-
-            for ss_name in ss_progress:
-                ss_progress.set_postfix_str(ss_name)
-
+            for ss_name in track(used_supersegments, "Supersegment models", transient=False):
                 needs_hri_pair = supersegment_needs_hri_pair(ss_name, segments, base_config)
 
                 # Check for existing model if reuse_models is enabled
@@ -643,19 +625,20 @@ def run_segments_parallel(
                         continue
 
                 logger.info(f"Training supersegment model: {ss_name}")
-                model_path = run_supersegment_training(
-                    supersegment_name=ss_name,
-                    supersegment_config=supersegments[ss_name],
-                    base_config=base_config,
-                    output_base=output_base,
-                    skip_dq_checks=skip_dq_checks,
-                    allow_dq_warnings=allow_dq_warnings,
-                    preloaded_data=preloaded_data,
-                    global_bin_edges=global_bin_edges,
-                    run_id=run_id,
-                    run_ts_iso=run_ts_iso,
-                    train_hri_pair=needs_hri_pair,
-                )
+                with full_console():  # the training log stays on the console in a quiet batch
+                    model_path = run_supersegment_training(
+                        supersegment_name=ss_name,
+                        supersegment_config=supersegments[ss_name],
+                        base_config=base_config,
+                        output_base=output_base,
+                        skip_dq_checks=skip_dq_checks,
+                        allow_dq_warnings=allow_dq_warnings,
+                        preloaded_data=preloaded_data,
+                        global_bin_edges=global_bin_edges,
+                        run_id=run_id,
+                        run_ts_iso=run_ts_iso,
+                        train_hri_pair=needs_hri_pair,
+                    )
                 if model_path:
                     supersegment_models[ss_name] = model_path
                 else:
@@ -721,25 +704,20 @@ def run_segments_parallel(
                 futures[future] = segment_name
 
             # Progress bar for parallel execution
-            seg_progress = tqdm(
-                as_completed(futures),
-                total=len(futures),
-                desc="Segments",
-                unit="segment",
-                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]",
-            )
-
-            for future in seg_progress:
-                segment_name = futures[future]
-                try:
-                    success = future.result()
-                    results[segment_name] = success
-                    status = "✓" if success else "✗"
-                    seg_progress.set_postfix_str(f"{segment_name} {status}", refresh=True)
-                except Exception as e:
-                    results[segment_name] = False
-                    seg_progress.set_postfix_str(f"{segment_name} ✗", refresh=True)
-                    logger.error(f"Segment {segment_name} raised exception: {e}")
+            with progress_bar("Segments", len(futures)) as seg_progress:
+                for future in as_completed(futures):
+                    segment_name = futures[future]
+                    try:
+                        success = future.result()
+                        results[segment_name] = success
+                        status = "✓" if success else "✗"
+                        seg_progress.note(f"{segment_name} {status}")
+                        seg_progress.advance()
+                    except Exception as e:
+                        results[segment_name] = False
+                        seg_progress.note(f"{segment_name} ✗")
+                        seg_progress.advance()
+                        logger.error(f"Segment {segment_name} raised exception: {e}")
 
     # Phase 2b: Run constrained segments sequentially (cutoff_floor_segment)
     if constrained:

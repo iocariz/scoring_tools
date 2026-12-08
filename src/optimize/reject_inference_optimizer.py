@@ -521,8 +521,11 @@ def run_reject_inference_optimization_optuna(
 
     sampler = optuna.samplers.TPESampler(seed=DEFAULT_RANDOM_STATE)
     study = optuna.create_study(direction="minimize", sampler=sampler)
-    callbacks = [_make_early_stopping_callback(early_stopping_rounds)] if early_stopping_rounds > 0 else None
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=True, callbacks=callbacks)
+    callbacks = [_make_early_stopping_callback(early_stopping_rounds)] if early_stopping_rounds > 0 else []
+    from src.core.progress import optuna_progress
+
+    with optuna_progress("Optuna · reject inference", n_trials) as on_trial:
+        study.optimize(objective, n_trials=n_trials, callbacks=[*callbacks, on_trial])
 
     n_ran = len(study.trials)
     if early_stopping_rounds > 0 and n_ran < n_trials:
