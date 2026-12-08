@@ -71,6 +71,7 @@ def run_sensitivity_analysis(
     perturbation_levels: list[float] | None = None,
     max_swapin_production_pct: float | None = None,
     max_swapin_risk: float | None = None,
+    max_swapin_hri: float | None = None,
     milp_time_limit: float = 30.0,
     fixed_cells: dict[int, int] | None = None,
     *,
@@ -117,6 +118,7 @@ def run_sensitivity_analysis(
             fixed_cells=fixed_cells,
             max_swapin_production_pct=max_swapin_production_pct,
             max_swapin_risk=max_swapin_risk,
+            max_swapin_hri=max_swapin_hri,
             time_limit=milp_time_limit,
         )
 
@@ -183,6 +185,7 @@ def sensitivity_cell_detail(
     perturbation_levels: list[float] | None = None,
     max_swapin_production_pct: float | None = None,
     max_swapin_risk: float | None = None,
+    max_swapin_hri: float | None = None,
     milp_time_limit: float = 30.0,
     fixed_cells: dict[int, int] | None = None,
     *,
@@ -232,6 +235,7 @@ def sensitivity_cell_detail(
             fixed_cells=fixed_cells,
             max_swapin_production_pct=max_swapin_production_pct,
             max_swapin_risk=max_swapin_risk,
+            max_swapin_hri=max_swapin_hri,
             time_limit=milp_time_limit,
         )
 

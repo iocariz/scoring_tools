@@ -384,6 +384,7 @@ def run_optimization_phase(
             n_points=settings.pareto_n_points,
             max_swapin_production_pct=settings.max_swapin_production_pct,
             max_swapin_risk=settings.max_swapin_risk,
+            max_swapin_hri=settings.max_swapin_hri,
             multiplier_h3=settings.multiplier_h3,
             milp_time_limit=settings.milp_time_limit,
             monotonicity_relaxation_enabled=settings.monotonicity_relaxation_enabled,

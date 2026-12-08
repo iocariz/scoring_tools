@@ -1301,6 +1301,7 @@ Selection rule: minimum calibration error among feasible solutions, with ties wi
 |:----|:-----|:--------|:------|:------------|
 | `max_swapin_production_pct` | float | `None` | 0-100 | Max % of total accepted production from swap-in. Use when risk committee limits portfolio growth from untested loans |
 | `max_swapin_risk` | float | `None` | 0-100 | Max `b2_ever_h6` (%) for swap-in population only. Use as a hard stop when RI metrics might be flawed |
+| `max_swapin_hri` | float | `None` | 0-100 | Max `hri_h6` (%) for swap-in population only. Needs `risk_indicator = "hri_h6"`; HRI units, not comparable to `max_swapin_risk`. |
 
 ##### Sensitivity Analysis
 
