@@ -389,7 +389,7 @@ def compute_acceptance_rates(
                 "non-score-rejections-over-10pct",
                 f"Non-score rejections are {other_pct:.0f}% of demand (over 10%) and are excluded from the "
                 "acceptance rates by design. If bin-level rates look noisy, rely on Bayesian smoothing / "
-                "min-obs rather than including them. Shares of the other segments at INFO.",
+                "min-obs rather than including them. Said once; each segment's share is at INFO in its log.",
             )
 
     logger.debug(

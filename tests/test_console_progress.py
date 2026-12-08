@@ -146,3 +146,24 @@ class TestQuieterWarnings:
                 "shrinkage-blind:['income_bin']", "Booked risk shrinkage: the risk model does not use ['income_bin']"
             )
         assert [level for level, _ in records] == ["WARNING", "DEBUG"]
+
+    def test_a_failed_dq_check_keeps_what_to_fix_at_error(self, records):
+        from src.data.data_quality import CheckResult, CheckStatus, DataQualityReport
+
+        check = CheckResult(name="Required Columns", status=CheckStatus.FAILED, message="Missing 1 required columns",
+                            details={"missing_columns": ["oa_amt"]})  # fmt: skip
+        DataQualityReport(checks=[check]).print_report()
+        assert any("oa_amt" in m for level, m in records if level == "ERROR")
+
+    def test_missing_values_warn_again_when_clearly_worse(self, records):
+        import numpy as np
+        import pandas as pd
+
+        from src.data.preprocess_improved import log_dataframe_stats
+
+        mild = pd.DataFrame({"a": [1.0] * 9 + [np.nan], "b": range(10)})
+        same = pd.DataFrame({"a": [2.0] * 9 + [np.nan], "b": range(10)})
+        worse = pd.DataFrame({"a": [1.0] + [np.nan] * 9, "b": range(10)})
+        for frame in (mild, same, worse):
+            log_dataframe_stats(frame, "Preprocessed data")
+        assert sum("columns with missing values" in m for level, m in records if level == "WARNING") == 2
