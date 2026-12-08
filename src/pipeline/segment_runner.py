@@ -7,6 +7,7 @@ Called by ``main.py`` (CLI) and ``src.pipeline.batch`` (one call per segment). A
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +15,7 @@ from loguru import logger
 from pydantic import ValidationError
 
 from src.core.config import OutputPaths
+from src.core.console import full_console
 from src.core.constants import Columns, StatusName
 from src.core.utils import calculate_annual_coef, seasonal_index
 from src.data.data_manager import DataValidationError, load_and_prepare_data
@@ -726,9 +728,11 @@ def run_pipeline(
 
         # Step 4: Risk inference (model training or loading)
         try:
-            risk_inference, reg_todu_amt_pile = run_inference_phase(
-                data_clean, settings, model_path, output=output, train_hri_pair=train_hri_pair
-            )
+            # Training is the phase to follow on the console, also in a quiet batch; loading a model is not.
+            with full_console() if model_path is None else nullcontext():
+                risk_inference, reg_todu_amt_pile = run_inference_phase(
+                    data_clean, settings, model_path, output=output, train_hri_pair=train_hri_pair
+                )
         except Exception as e:
             raise InferencePhaseError(f"[{segment}] Inference phase failed") from e
 

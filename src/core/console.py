@@ -23,6 +23,8 @@ PLAIN_FORMAT = "{time:HH:mm:ss} | {level: <7} | {message}"
 
 _console: Console | None = None
 _sink_id: int | None = None
+_configured_level: str | None = None
+_warned: set[str] = set()
 
 
 def get_console() -> Console:
@@ -62,6 +64,41 @@ def quiet_console(quiet: bool) -> Iterator[None]:
             os.environ[CONSOLE_LEVEL_ENV] = previous
 
 
+@contextmanager
+def full_console() -> Iterator[None]:
+    """Lift the batch's warnings-only override for a phase the person wants to follow (model training).
+
+    The console goes back to the level the run configured (``log_level``, INFO by default) and the
+    override is restored on exit — also for the worker processes started afterwards.
+    """
+    previous = os.environ.pop(CONSOLE_LEVEL_ENV, None)
+    if previous is not None and _configured_level is not None:
+        configure_console(_configured_level)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            os.environ[CONSOLE_LEVEL_ENV] = previous
+            if _configured_level is not None:
+                configure_console(_configured_level)
+
+
+def warn_once(key: str, message: str) -> None:
+    """A warning the first time *key* is seen in this process, DEBUG afterwards.
+
+    For facts about the configuration or the shared grid that every segment of a batch would
+    repeat. The log file keeps every occurrence (at DEBUG).
+    """
+    first = key not in _warned
+    _warned.add(key)
+    logger.opt(depth=1).log("WARNING" if first else "DEBUG", message)
+
+
+def reset_warned() -> None:
+    """Forget what :func:`warn_once` has shown (start of a batch, tests)."""
+    _warned.clear()
+
+
 def add_console_sink(level: str, console: Console | None = None) -> int:
     """Add a loguru sink on *console* and return its id.
 
@@ -89,7 +126,8 @@ def configure_console(configured_level: str) -> None:
     The first call removes loguru's default stderr sink; later calls replace only the sink added
     here, so file sinks added by callers (``--log-file``, per-segment logs) are never stripped.
     """
-    global _sink_id
+    global _sink_id, _configured_level
+    _configured_level = configured_level
     new_sink = add_console_sink(console_level(configured_level))  # first: a bad level must not leave the run mute
     for old_sink in (0, _sink_id):
         if old_sink is not None:

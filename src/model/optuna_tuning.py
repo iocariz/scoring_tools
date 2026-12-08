@@ -13,6 +13,7 @@ from sklearn.metrics import mean_squared_error
 from xgboost import XGBRegressor
 
 from src.core.constants import DEFAULT_RANDOM_STATE
+from src.core.progress import optuna_progress
 from src.model.estimators import HurdleRegressor, TweedieGLM, prepare_model_input
 from src.model.models import transform_variables
 from src.model.training import (
@@ -146,7 +147,8 @@ def tune_tree_models(
         return mean_score
 
     study_xgb = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_state))
-    study_xgb.optimize(objective_xgb, n_trials=n_trials, show_progress_bar=True)
+    with optuna_progress("Optuna · XGBoost", n_trials) as on_trial:
+        study_xgb.optimize(objective_xgb, n_trials=n_trials, callbacks=[on_trial])
 
     best_xgb_params = study_xgb.best_params
     best_xgb_params["monotone_constraints"] = xgb_monotone
@@ -180,7 +182,8 @@ def tune_tree_models(
         return mean_score
 
     study_lgb = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_state))
-    study_lgb.optimize(objective_lgb, n_trials=n_trials, show_progress_bar=True)
+    with optuna_progress("Optuna · LightGBM", n_trials) as on_trial:
+        study_lgb.optimize(objective_lgb, n_trials=n_trials, callbacks=[on_trial])
 
     best_lgb_params = study_lgb.best_params
     best_lgb_params["monotone_constraints"] = lgb_monotone
@@ -326,7 +329,8 @@ def tune_linear_models(
     def optimize_and_evaluate(objective_func, create_model_func, name_func):
         study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=random_state))
         try:
-            study.optimize(objective_func, n_trials=n_trials, show_progress_bar=True)
+            with optuna_progress("Optuna · feature set", n_trials) as on_trial:
+                study.optimize(objective_func, n_trials=n_trials, callbacks=[on_trial])
             if study.best_value == np.inf:
                 return
             best_model = create_model_func(study.best_params)

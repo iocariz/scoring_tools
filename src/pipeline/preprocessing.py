@@ -75,7 +75,7 @@ def run_preprocessing_phase(
                     "proceed past soft warnings, or --skip-dq-checks to skip DQ entirely."
                 )
                 return None
-            logger.warning(f"[{segment}] {len(dq_report.warnings)} data quality warnings. Proceeding with caution.")
+            logger.info(f"[{segment}] {len(dq_report.warnings)} data quality warnings. Proceeding with caution.")
 
     # Preprocessing
     data_clean, data_booked, data_demand = complete_preprocessing_pipeline(data, settings)
