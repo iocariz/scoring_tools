@@ -510,6 +510,9 @@ class PreprocessingSettings(BaseModel):
     # Swap-in (repesca) constraints for MILP optimization
     max_swapin_production_pct: float | None = Field(default=None, ge=0, le=100)
     max_swapin_risk: float | None = Field(default=None, ge=0, le=100)
+    # The same cap in HRI units (plain ratio %, not comparable to the b2 one). Needs
+    # risk_indicator="hri_h6": only that run models the HRI of the rejected demand.
+    max_swapin_hri: float | None = Field(default=None, ge=0, le=100)
 
     # MILP / Pareto / bootstrap tuning
     milp_time_limit: float = Field(default=30.0, gt=0, description="MILP solver time limit in seconds")
@@ -867,6 +870,11 @@ class PreprocessingSettings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_risk_indicator(self) -> "PreprocessingSettings":
+        if self.max_swapin_hri is not None and self.risk_indicator != "hri_h6":
+            raise ValueError(
+                "`max_swapin_hri` needs risk_indicator='hri_h6': only an HRI-optimised run models the HRI of "
+                "the rejected demand, so the cap could not bind. Use `max_swapin_risk` (b2 units) instead."
+            )
         if self.risk_indicator == "hri_h6":
             if self.optimum_hri is None:
                 raise ValueError(
