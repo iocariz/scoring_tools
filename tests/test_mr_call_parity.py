@@ -14,14 +14,18 @@ MR_ONLY_OMITS = {"b2_output_path", "booked_risk_shrinkage_strength"}
 DIFFERENT_BY_DESIGN = {"stressor", "per_bin_stress", "data_booked", "data_demand"}
 
 
+REPO = Path(__file__).resolve().parents[1]
+
+
 def _call_keywords(path: str) -> dict[str, str]:
-    tree = ast.parse(Path(path).read_text())
+    tree = ast.parse((REPO / path).read_text())
     calls = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "run_optimization_pipeline"
     ]
     assert len(calls) == 1, f"{path}: expected one call, found {len(calls)}"
+    assert not calls[0].args, f"{path}: positional arguments escape this comparison"
     return {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}
 
 
@@ -39,3 +43,62 @@ def test_shared_settings_are_read_from_the_same_place():
     assert differing == set()
     for name in ("inv_vars", "multiplier", "reject_no_demand_anchor_percentile", "reject_confidence_scale"):
         assert mr[name] == f"settings.{name}"
+
+
+class TestResimulationKeepsTheDirections:
+    """A resimulation skips preprocessing, which is what fills `inv_vars`: it was left empty there."""
+
+    @staticmethod
+    def _settings(directions=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(variables=["a", "b"], directions=dict(directions or {}), inv_vars=[])
+
+    def test_restored_from_the_run(self):
+        from src.pipeline.segment_runner import _restore_directions
+
+        settings = self._settings()
+        _restore_directions(settings, {"directions": {"a": -1, "b": 1}, "inv_vars": ["a"]}, "seg")
+        assert settings.inv_vars == ["a"] and settings.directions == {"a": -1, "b": 1}
+
+    def test_an_older_run_falls_back_to_the_config_and_reports_what_is_missing(self):
+        from loguru import logger
+
+        from src.pipeline.segment_runner import _restore_directions
+
+        settings = self._settings({"a": -1})
+        seen = []
+        sink = logger.add(lambda m: seen.append(m.record["message"]), level="WARNING")
+        try:
+            _restore_directions(settings, {}, "seg")
+        finally:
+            logger.remove(sink)
+        assert settings.inv_vars == ["a"]
+        assert len(seen) == 1 and "['b']" in seen[0]
+
+    def test_an_older_run_with_every_direction_declared_is_silent(self):
+        from loguru import logger
+
+        from src.pipeline.segment_runner import _restore_directions
+
+        settings = self._settings({"a": -1, "b": -1})
+        seen = []
+        sink = logger.add(lambda m: seen.append(m.record["message"]), level="WARNING")
+        try:
+            _restore_directions(settings, {}, "seg")
+        finally:
+            logger.remove(sink)
+        assert settings.inv_vars == ["a", "b"] and not seen
+
+    def test_the_run_saves_them(self, tmp_path):
+        import json
+
+        from tests.test_audit_2026_10_31 import _resim_fixture, _settings
+
+        settings = _settings()
+        settings.directions.update({settings.variables[0]: -1})
+        settings.inv_vars.append(settings.variables[0])
+        output = _resim_fixture(tmp_path, settings)
+        meta = json.loads(Path(output.resimulation_meta_json).read_text())
+        assert meta["inv_vars"] == [settings.variables[0]]
+        assert meta["directions"][settings.variables[0]] == -1

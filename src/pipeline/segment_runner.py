@@ -148,6 +148,28 @@ def _with_seasonal_index(settings, data: pd.DataFrame, segment: str):
     return settings.model_copy(update={"annualization_seasonal_index": index})
 
 
+def _restore_directions(settings, meta: dict, segment: str) -> None:
+    """Give a resimulation the variable directions the full run worked with (in place).
+
+    Preprocessing sets ``settings.directions`` / ``settings.inv_vars`` — from the config or inferred
+    from the data — and a resimulation does not run it, so both stayed empty: the MR reject
+    inference, the audit and the acceptance grids then read every variable as rising risk. Runs
+    saved before 2026-12-12 carry no directions; the config's explicit ones are used and a
+    variable without one is reported.
+    """
+    if "inv_vars" in meta:
+        settings.directions.update(meta.get("directions", {}))
+        settings.inv_vars[:] = meta["inv_vars"]
+        return
+    undeclared = [v for v in settings.variables if v not in settings.directions]
+    settings.inv_vars[:] = [v for v in settings.variables if settings.directions.get(v) == -1]
+    if undeclared:
+        logger.warning(
+            f"[{segment}] This run was saved without its variable directions and the config declares none for "
+            f"{undeclared}: they are read as rising risk in the resimulation. Re-run the full pipeline to fix."
+        )
+
+
 def _save_resimulation_artifacts(
     output: OutputPaths,
     data_clean: pd.DataFrame,
@@ -173,6 +195,9 @@ def _save_resimulation_artifacts(
         "tasa_fin": tasa_fin,
         "annual_coef": annual_coef,
         "config_hash": _config_hash(settings),
+        # Set by preprocessing (explicit or inferred from the data), which a resimulation skips.
+        "directions": dict(settings.directions),
+        "inv_vars": list(settings.inv_vars),
     }
     if settings.seasonal_index_in_use() is not None:
         meta["seasonal_index"] = {str(month): value for month, value in settings.seasonal_index_in_use().items()}
@@ -430,6 +455,8 @@ def run_resimulation(
             settings = settings.model_copy(
                 update={"annualization_seasonal_index": {int(month): float(v) for month, v in saved_index.items()}}
             )
+
+    _restore_directions(settings, meta, segment)
 
     # 4. Load data artifacts
     logger.info(f"[{segment}] Resimulation: loading artifacts...")
