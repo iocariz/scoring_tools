@@ -2973,7 +2973,14 @@ def process_mr_period(
             reject_include_all_rejections=settings.reject_include_all_rejections,
             reject_acceptance_recent_months=settings.reject_acceptance_recent_months,
             reject_acceptance_decay_half_life_months=settings.reject_acceptance_decay_half_life_months,
+            reject_acceptance_date_col=settings.reject_acceptance_date_col,
             reject_apply_h3_multiplier=settings.reject_apply_h3_multiplier,
+            # Same reject-inference settings as the main period. Without `inv_vars` the isotonic
+            # step ordered the multipliers as if risk ROSE with every bin, whatever `directions` says.
+            reject_no_demand_anchor_percentile=settings.reject_no_demand_anchor_percentile,
+            reject_confidence_scale=settings.reject_confidence_scale,
+            multiplier=settings.multiplier,
+            inv_vars=settings.inv_vars,
             per_bin_stress=None,
             per_bin_tasa_fin=per_bin_tasa_fin,
         )
