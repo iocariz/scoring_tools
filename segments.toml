@@ -72,12 +72,12 @@ bin_edges.income_bin = [-inf, 2000.0, inf]
 [segments.direct-pl-new]
 segment_filter = "direct/pl/new"
 dq_min_booked_ratio = 0.005  # new customers book under 1% of demand (0.9% on the 2026-12 extract)
-optimum_risk = 1.2  # CHANGED (was 1.1)
+optimum_risk = 1.6  # CHANGED 2026-12-12 (was 1.2): business target for new PL customers, b2
 risk_step = 0.1
 reporting_supersegment = "direct-pl-new"
 modelling_supersegment = "direct"
 min_risk = 0.8  # Optional: minimum risk for global allocation
-max_risk = 1.3  # Optional: maximum risk for global allocation
+max_risk = 1.6  # Optional: maximum risk for global allocation (raised with the target, was 1.3)
 
 [reporting_supersegments.direct-pl-known-no-premium]
 segment_filters = ["direct/pl/known/nopremium/a-b", "direct/pl/known/nopremium/c-d","direct/pl/known/nopremium/e-f"]
@@ -95,7 +95,7 @@ cutoff_floor_segment = "direct-known-no_premium-cd"  # Must accept at least what
 
 [segments.direct-known-no_premium-cd]
 segment_filter = "direct/pl/known/nopremium/c-d"
-optimum_risk = 1.3  # CHANGED 2026-12-06 (was 1.4): drops the cells behind the out-of-time jump (MR 1.77% -> 1.53%)
+optimum_risk = 1.35  # CHANGED 2026-12-12 (was 1.3): pooled no-premium target 1.3% (ab+cd+ef); 1.40 brings back the out-of-time jump
 risk_step = 0.1
 reporting_supersegment = "direct-pl-known-no-premium"
 modelling_supersegment = "direct"
@@ -105,12 +105,12 @@ cutoff_floor_segment = "direct-known-no_premium-ef"
 
 [segments.direct-known-no_premium-ef]
 segment_filter = "direct/pl/known/nopremium/e-f"
-optimum_risk = 1.4  # CHANGED (was 1.09)
+optimum_risk = 1.6  # CHANGED 2026-12-12 (was 1.4): pooled no-premium target 1.3% (ab+cd+ef)
 risk_step = 0.1
 reporting_supersegment = "direct-pl-known-no-premium"
 modelling_supersegment = "direct"
 min_risk = 0.8
-max_risk = 1.5
+max_risk = 1.6  # raised with the target (was 1.5)
 
 [segments.direct-pl-known-premium]
 segment_filter = "direct/pl/known/premium"
