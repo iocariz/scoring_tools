@@ -27,9 +27,13 @@ from src.studies.hri.comparison import B2_MULTIPLIER, accepted_flags
 
 NUM, DEN = "h_num_h6", "h_den_h6"
 LEVEL_STEP = 0.05
-#: Ladder around each target, in steps of ``LEVEL_STEP``.
-B2_STEPS = range(-6, 7)
-HRI_STEPS = range(-5, 7)
+#: Each ladder starts this many steps under its target and climbs until its realised HRI has been
+#: above the largest cap ``STEPS_ABOVE`` times (so no cap is answered by a ladder that stops short).
+FIRST_STEP = -6
+MAX_STEPS = 40
+STEPS_ABOVE = 2
+#: Share of bootstrap replicates in which both orderings must reach a cap for its interval to be shown.
+MIN_VALID_SHARE = 0.9
 #: Realised-HRI ceilings the two orderings are compared at: the HRI target and the steps above it.
 CAP_STEPS = range(0, 6)
 N_BOOTSTRAP = 2000
@@ -62,12 +66,15 @@ def load_cohorts(run_dir: Path, variables: list[str]) -> tuple[pd.DataFrame, pd.
     if "date_ini_book_obs_mr" not in config or "date_fin_book_obs_mr" not in config:
         return None
     columns = [*variables, "mis_date", "status_name", NUM, DEN]
-    later = pd.read_parquet(paths[1], columns=columns)
+    try:
+        later = pd.read_parquet(paths[1], columns=columns)
+        study = pd.read_parquet(paths[0], columns=[c for c in columns if c != "mis_date"])
+    except (ValueError, KeyError):  # a run without the HRI columns
+        return None
     dates = pd.to_datetime(later["mis_date"])
     window = (dates >= pd.Timestamp(config["date_ini_book_obs_mr"])) & (
         dates <= pd.Timestamp(config["date_fin_book_obs_mr"])
     )
-    study = pd.read_parquet(paths[0], columns=[c for c in columns if c != "mis_date"])
     return _matured(study), _matured(later[window])
 
 
@@ -97,7 +104,13 @@ def paired_difference(loans: pd.DataFrame, in_a: np.ndarray, in_b: np.ndarray) -
         return None
     values = np.asarray(diffs)
     lower, upper = np.percentile(values, [2.5, 97.5])
-    return {"lower": float(lower), "upper": float(upper), "share_b_worse": float((values > 0).mean())}
+    gap = 100 * (num[in_b].sum() / den[in_b].sum() - num[in_a].sum() / den[in_a].sum())
+    return {
+        "gap": float(gap),
+        "lower": float(lower),
+        "upper": float(upper),
+        "share_b_worse": float((values > 0).mean()),
+    }
 
 
 def _solve(surface: pd.DataFrame, variables: list[str], inv_vars: list[str], level: float, order: str):
@@ -118,37 +131,97 @@ def ordering_ladder(
     variables: list[str],
     inv_vars: list[str],
     later: pd.DataFrame,
-    levels: dict[str, list[float]],
-) -> pd.DataFrame:
-    """One row per (ordering, in-sample level): production in sample and realised HRI afterwards."""
-    rows = []
-    for order, order_levels in levels.items():
-        for level in order_levels:
+    targets: dict[str, float],
+    max_cap: float,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """One row per (ordering, in-sample level): production in sample and realised HRI afterwards.
+
+    Both orderings are solved on the SAME surface. Also returns, per row, which later loans the
+    decision accepts (rows x loans), so the ladder can be re-valued on resampled loans.
+    """
+    rows, members = [], []
+    for order, target in targets.items():
+        above = 0
+        for k in range(FIRST_STEP, FIRST_STEP + MAX_STEPS):
+            level = round(target + LEVEL_STEP * k, 4)
+            if level <= 0:
+                continue
             accepted = _solve(surface, variables, inv_vars, level, order)
             if accepted is None or not accepted.any():
                 continue
-            after = read_group(later, surface.loc[accepted, variables], variables)
+            inside = accepted_flags(later, surface.loc[accepted, variables], variables)
+            exposure = float(later.loc[inside, DEN].sum())
+            after = float(100 * later.loc[inside, NUM].sum() / exposure) if exposure > 0 else float("nan")
             rows.append(
                 {
                     "order": order,
                     "level": level,
                     "cells": int(accepted.sum()),
                     "production": float(surface.loc[accepted, "oa_amt_h0"].sum()),
-                    "after_hri_pct": after.hri_pct,
-                    "after_events": after.events,
+                    "after_hri_pct": after,
+                    "after_events": int((later.loc[inside, NUM] > 0).sum()),
                 }
             )
-    return pd.DataFrame(rows, columns=["order", "level", "cells", "production", "after_hri_pct", "after_events"])
+            members.append(inside)
+            above += after > max_cap
+            if above >= STEPS_ABOVE or accepted.all():
+                break
+    frame = pd.DataFrame(rows, columns=["order", "level", "cells", "production", "after_hri_pct", "after_events"])
+    return frame, np.asarray(members, dtype=bool).reshape(len(rows), len(later))
+
+
+def _best_under(after: np.ndarray, production: np.ndarray, cap: float) -> float:
+    """Largest production among the points whose realised HRI is at or under *cap* (NaN if none)."""
+    within = after <= cap
+    return float(production[within].max()) if within.any() else float("nan")
 
 
 def production_at_realised(ladder: pd.DataFrame, caps: list[float]) -> pd.DataFrame:
     """Largest in-sample production each ordering reaches with a realised HRI at or under each cap."""
-    rows = []
-    for cap in caps:
-        within = ladder[ladder["after_hri_pct"] <= cap]
-        best = within.groupby("order")["production"].max()
-        rows.append({"cap": cap, "b2": best.get("b2", float("nan")), "hri": best.get("hri", float("nan"))})
+    by_order = {
+        order: (
+            ladder.loc[ladder["order"] == order, "after_hri_pct"].to_numpy(float),
+            ladder.loc[ladder["order"] == order, "production"].to_numpy(float),
+        )
+        for order in ("b2", "hri")
+    }
+    rows = [{"cap": cap, **{order: _best_under(*by_order[order], cap) for order in by_order}} for cap in caps]
     return pd.DataFrame(rows, columns=["cap", "b2", "hri"])
+
+
+def difference_intervals(
+    ladder: pd.DataFrame, members: np.ndarray, later: pd.DataFrame, caps: list[float]
+) -> pd.DataFrame:
+    """95% interval of the production difference (HRI ordering vs b2, %) at each cap.
+
+    The decisions of the ladder are held fixed and the later loans resampled: each replicate
+    re-values every decision and repeats the cap lookup, so the interval carries the noise of
+    choosing a ladder point on a realised rate with few events. NaN when the two orderings do
+    not both reach the cap in ``MIN_VALID_SHARE`` of the replicates.
+    """
+    rng = np.random.default_rng(SEED)
+    num, den = later[NUM].to_numpy(float), later[DEN].to_numpy(float)
+    inside = members.astype(float)
+    production = ladder["production"].to_numpy(float)
+    is_hri = (ladder["order"] == "hri").to_numpy()
+    diffs = np.full((N_BOOTSTRAP, len(caps)), np.nan)
+    for i in range(N_BOOTSTRAP):
+        weights = rng.multinomial(len(later), np.full(len(later), 1 / len(later))) if len(later) else np.array([])
+        exposure = inside @ (weights * den)
+        after = np.divide(
+            100 * (inside @ (weights * num)), exposure, out=np.full(len(ladder), np.nan), where=exposure > 0
+        )
+        for j, cap in enumerate(caps):
+            b2 = _best_under(after[~is_hri], production[~is_hri], cap)
+            hri = _best_under(after[is_hri], production[is_hri], cap)
+            diffs[i, j] = 100 * (hri / b2 - 1) if b2 > 0 else np.nan
+    rows = []
+    for j, cap in enumerate(caps):
+        valid = diffs[:, j][~np.isnan(diffs[:, j])]
+        enough = len(valid) >= MIN_VALID_SHARE * N_BOOTSTRAP
+        lower, upper = np.percentile(valid, [2.5, 97.5]) if enough else (np.nan, np.nan)
+        rows.append({"cap": cap, "diff_lower": float(lower), "diff_upper": float(upper)})
+    return pd.DataFrame(rows, columns=["cap", "diff_lower", "diff_upper"])
 
 
 def ordering_check(run_dir: Path, r: dict) -> dict | None:
@@ -177,15 +250,17 @@ def ordering_check(run_dir: Path, r: dict) -> dict | None:
             "after": read_group(later, cells(flags), variables),
         }
 
-    def levels(target: float, steps: range) -> list[float]:
-        return [round(target + LEVEL_STEP * k, 4) for k in steps if target + LEVEL_STEP * k > 0]
-
-    ladder = ordering_ladder(
+    caps = [round(r["target_hri"] + LEVEL_STEP * k, 4) for k in CAP_STEPS]
+    ladder, members = ordering_ladder(
         surface,
         variables,
         sorted(r["higher_is_safer"]),
         later,
-        {"b2": levels(r["target_b2"], B2_STEPS), "hri": levels(r["target_hri"], HRI_STEPS)},
+        {"b2": r["target_b2"], "hri": r["target_hri"]},
+        max(caps),
+    )
+    at_realised = production_at_realised(ladder, caps).merge(
+        difference_intervals(ladder, members, later, caps), on="cap"
     )
     return {
         "later_loans": len(later),
@@ -196,6 +271,6 @@ def ordering_check(run_dir: Path, r: dict) -> dict | None:
             later, accepted_flags(later, cells(in_b2), variables), accepted_flags(later, cells(in_equal), variables)
         ),
         "ladder": ladder,
-        "at_realised": production_at_realised(ladder, levels(r["target_hri"], CAP_STEPS)),
+        "at_realised": at_realised,
         "level_step": LEVEL_STEP,
     }

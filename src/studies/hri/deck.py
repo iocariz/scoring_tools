@@ -226,7 +226,7 @@ def slide_title(prs, r: dict, today: str, population: str) -> None:
     )
 
 
-def slide_summary(prs, r: dict, period: str) -> None:
+def slide_summary(prs, r: dict, period: str, ordering: dict | None = None) -> None:
     slide = _blank(prs)
     y = _header(slide, "Lo que dice la simulación", "Resumen", period)
     b2, hri = r["b2"], r["hri"]
@@ -271,7 +271,9 @@ def slide_summary(prs, r: dict, period: str) -> None:
         wording.indicator_bullet(r),
         wording.after_summary(r),
     ]
-    _bullets(slide, MARGIN, y + Inches(1.9), W - 2 * MARGIN, items, size=13)
+    if ordering is not None and (gain := wording.ordering_summary(ordering, r)):
+        items.append(gain)
+    _bullets(slide, MARGIN, y + Inches(1.9), W - 2 * MARGIN, items, size=13 if len(items) <= 3 else 12.5)
 
 
 def slide_design(prs, r: dict, period: str, population: str) -> None:
@@ -629,7 +631,7 @@ def _interval_sentence(r: dict) -> str:
     return sentence
 
 
-def slide_closing(prs, r: dict, has_equivalence: bool = False) -> None:
+def slide_closing(prs, r: dict, has_equivalence: bool = False, ordering: dict | None = None) -> None:
     slide = _blank(prs)
     y = _header(slide, "Qué hay que decidir y qué falta", "Decisión y límites")
     half = (W - 2 * MARGIN - Inches(0.5)) / 2
@@ -654,7 +656,7 @@ def slide_closing(prs, r: dict, has_equivalence: bool = False) -> None:
                 else "Solo se ha simulado esta población. La equivalencia entre objetivos puede ser distinta en cada segmento.",
             ),
         ]
-        + ([gain] if (gain := wording.unconfirmed_gain(r)) else []),
+        + ([gain] if (gain := _gain_point(r, ordering)) else []),
         size=12.5,
     )
     x2 = MARGIN + half + Inches(0.5)
@@ -685,20 +687,35 @@ def slide_closing(prs, r: dict, has_equivalence: bool = False) -> None:
     )
 
 
+def _gain_point(r: dict, ordering: dict | None) -> tuple[str, str] | None:
+    """El punto del cierre sobre la ganancia de ordenar por HRI: contrastado si hay datos por préstamo."""
+    if ordering is not None and (point := wording.ordering_summary(ordering, r)):
+        return point
+    return wording.unconfirmed_gain(r)
+
+
 def slide_ordering(prs, r: dict, o: dict, period: str) -> None:
     """A igual HRI realizado en la cohorte posterior, ¿qué ordenación da más producción?"""
     slide = _blank(prs)
-    y = _header(slide, wording.ordering_title(o), "Contraste de la ordenación", period)
+    y = _header(slide, wording.ordering_title(o, r), "Contraste de la ordenación", period)
 
     def cell(value: float) -> str:
         return "—" if np.isnan(value) else meur(value)
 
-    rows = [["HRI después, como máximo", "Ordenando por b2", "Ordenando por HRI", "Diferencia"]]
-    for row in o["at_realised"].itertuples():
-        both = not (np.isnan(row.b2) or np.isnan(row.hri))
-        rows.append([f"{es(row.cap, 2)} %", cell(row.b2), cell(row.hri), delta_pct(row.hri, row.b2) if both else "—"])
+    rows = [["HRI después, como máximo", "Ordenando por b2", "Ordenando por HRI", "Diferencia", "Intervalo al 95 %"]]
+    for _, row in o["at_realised"].iterrows():
+        both = not (np.isnan(row["b2"]) or np.isnan(row["hri"]))
+        rows.append(
+            [
+                f"{es(row['cap'], 2)} %",
+                cell(row["b2"]),
+                cell(row["hri"]),
+                delta_pct(row["hri"], row["b2"]) if both else "—",
+                wording.ordering_interval(row) if both else "—",
+            ]
+        )
     bottom = _table(
-        slide, MARGIN, y + Inches(0.1), W - 2 * MARGIN, rows, col_w=[2.6, 2.2, 2.2, 1.6], row_h=0.38, font_pt=12
+        slide, MARGIN, y + Inches(0.1), W - 2 * MARGIN, rows, col_w=[2.4, 1.9, 1.9, 1.3, 2.6], row_h=0.38, font_pt=12
     )
     _bullets(
         slide,
@@ -708,12 +725,13 @@ def slide_ordering(prs, r: dict, o: dict, period: str) -> None:
         [
             (
                 "Cómo se mide.",
-                "Cada ordenación se resuelve en una escalera de niveles (pasos de "
+                "Las dos ordenaciones se resuelven sobre la misma superficie de celdas en una escalera de niveles (pasos de "
                 f"{es(o['level_step'], 2)} puntos) y cada decisión se aplica a la cohorte posterior. La tabla da la mayor "
-                "producción en la muestra que cada ordenación consigue sin pasar de ese HRI después.",
+                "producción en la muestra que cada ordenación consigue sin pasar de ese HRI después; el intervalo remuestrea "
+                "los préstamos de esa cohorte. Solo hay diferencia probada si el intervalo no contiene el cero.",
             ),
             wording.ordering_cells(o),
-            wording.ordering_uncertainty(o, r),
+            wording.ordering_uncertainty(o),
         ],
         size=12.5,
     )
@@ -745,7 +763,10 @@ def build(
     prs.slide_width, prs.slide_height = W, H
     d = date.today()
     slide_title(prs, r, today or f"{d.day} {MESES[d.month - 1]} {d.year}", population)
-    slide_summary(prs, r, period)
+    ordering = ordering_check(runs_dir / "B" / segment, r)
+    if ordering is not None and ordering["at_realised"].dropna(how="all", subset=["b2", "hri"]).empty:
+        ordering = None
+    slide_summary(prs, r, period, ordering)
     slide_design(prs, r, period, population)
     slide_results(prs, r, charts["production"], period)
     if charts["bridge"]:
@@ -754,12 +775,11 @@ def build(
     if charts["cells_equal"]:
         slide_cells(prs, r, charts["cells_equal"], period, equal_exigency=True)
     slide_out_of_time(prs, r, period)
-    ordering = ordering_check(runs_dir / "B" / segment, r)
-    if ordering is not None and not ordering["at_realised"].empty:
+    if ordering is not None:
         slide_ordering(prs, r, ordering, period)
     if not equivalence.empty:
         slide_equivalence(prs, r, equivalence, period)
-    slide_closing(prs, r, has_equivalence=not equivalence.empty)
+    slide_closing(prs, r, has_equivalence=not equivalence.empty, ordering=ordering)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out_path))
     return out_path
