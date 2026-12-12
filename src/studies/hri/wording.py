@@ -246,3 +246,66 @@ def unconfirmed_gain(r: dict) -> tuple[str, str] | None:
         f"esas celdas dan un HRI de {es(equal.mr_hri_pct, 2)} % frente a {es(b2.mr_hri_pct, 2)} % de la decisión de hoy. "
         "La ganancia no está confirmada fuera de muestra.",
     )
+
+
+def _signed(value: float) -> str:
+    return f"{value:+.2f}".replace(".", ",")
+
+
+def _thousands(value: int) -> str:
+    return f"{value:,}".replace(",", ".")
+
+
+def _at_target(o: dict) -> tuple[float, float, float] | None:
+    """(tope, producción por b2, por HRI) al tope más exigente en que las dos ordenaciones tienen un punto."""
+    table = o["at_realised"].dropna(subset=["b2", "hri"])
+    if table.empty:
+        return None
+    row = table.iloc[0]
+    return float(row["cap"]), float(row["b2"]), float(row["hri"])
+
+
+def ordering_title(o: dict) -> str:
+    """Título de la diapositiva que contrasta la ordenación a igual HRI realizado."""
+    at_target = _at_target(o)
+    if at_target is None:
+        return "A igual HRI posterior, las dos ordenaciones no se pueden comparar"
+    cap, b2, hri = at_target
+    start = f"A igual HRI posterior ({es(cap, 2)} %), ordenar por HRI "
+    if abs(hri / b2 - 1) < SMALL_EFFECT:
+        return start + "no cambia la producción"
+    if hri < b2:
+        return start + "no da más producción"
+    return start + "da más producción"
+
+
+def ordering_cells(o: dict) -> tuple[str, str]:
+    """Qué pasa después con las celdas que solo acepta cada ordenación."""
+    added, dropped = o["only_hri"], o["only_b2"]
+    text = (
+        f"Las {added['cells']} celdas que solo acepta el HRI tenían un HRI observado de "
+        f"{es(added['before'].hri_pct, 2)} % en la muestra ({added['before'].events} impagos) y dan "
+        f"{es(added['after'].hri_pct, 2)} % después ({_thousands(added['after'].loans)} préstamos, {added['after'].events} impagos). "
+        f"Las {dropped['cells']} que solo acepta el b2 dan {es(dropped['after'].hri_pct, 2)} % después."
+    )
+    if math.isnan(added["after"].hri_pct) or math.isnan(dropped["after"].hri_pct):
+        return "Las celdas que cambian.", text
+    if added["after"].hri_pct > dropped["after"].hri_pct:
+        return "Las celdas que el HRI añade salen peor que las que quita.", text
+    return "Las celdas que el HRI añade salen mejor que las que quita.", text
+
+
+def ordering_uncertainty(o: dict, r: dict) -> tuple[str, str]:
+    """Cuánta confianza merece la diferencia entre la decisión de hoy y la de igual exigencia."""
+    base = f"La cohorte posterior tiene {_thousands(o['later_loans'])} préstamos con HRI madurado y {o['later_events']} impagos. "
+    diff = o["difference"]
+    if diff is None:
+        return "Con qué confianza.", base + "No hay datos para medir la diferencia entre las dos decisiones."
+    gap = r["equal"].mr_hri_pct - r["b2"].mr_hri_pct
+    conclusive = diff["lower"] > 0 or diff["upper"] < 0
+    return (
+        "La diferencia es concluyente." if conclusive else "La diferencia no es concluyente.",
+        base + f"Entre la decisión de hoy y la de igual exigencia hay {_signed(gap)} puntos de HRI después, con un "
+        f"intervalo de {_signed(diff['lower'])} a {_signed(diff['upper'])}"
+        + ("." if conclusive else ": se lee como «ganancia no confirmada», no como «ordenar por HRI es peor»."),
+    )

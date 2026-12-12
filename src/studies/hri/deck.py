@@ -39,6 +39,7 @@ from src.studies.apple.followup_deck import (
 )
 from src.studies.hri import wording
 from src.studies.hri.comparison import compare, segment_equivalences
+from src.studies.hri.out_of_time import ordering_check
 from src.studies.hri.wording import delta_pct
 
 ONLY_HRI = "#E67E22"  # celdas que solo acepta el HRI
@@ -684,6 +685,40 @@ def slide_closing(prs, r: dict, has_equivalence: bool = False) -> None:
     )
 
 
+def slide_ordering(prs, r: dict, o: dict, period: str) -> None:
+    """A igual HRI realizado en la cohorte posterior, ¿qué ordenación da más producción?"""
+    slide = _blank(prs)
+    y = _header(slide, wording.ordering_title(o), "Contraste de la ordenación", period)
+
+    def cell(value: float) -> str:
+        return "—" if np.isnan(value) else meur(value)
+
+    rows = [["HRI después, como máximo", "Ordenando por b2", "Ordenando por HRI", "Diferencia"]]
+    for row in o["at_realised"].itertuples():
+        both = not (np.isnan(row.b2) or np.isnan(row.hri))
+        rows.append([f"{es(row.cap, 2)} %", cell(row.b2), cell(row.hri), delta_pct(row.hri, row.b2) if both else "—"])
+    bottom = _table(
+        slide, MARGIN, y + Inches(0.1), W - 2 * MARGIN, rows, col_w=[2.6, 2.2, 2.2, 1.6], row_h=0.38, font_pt=12
+    )
+    _bullets(
+        slide,
+        MARGIN,
+        bottom + Inches(0.3),
+        W - 2 * MARGIN,
+        [
+            (
+                "Cómo se mide.",
+                "Cada ordenación se resuelve en una escalera de niveles (pasos de "
+                f"{es(o['level_step'], 2)} puntos) y cada decisión se aplica a la cohorte posterior. La tabla da la mayor "
+                "producción en la muestra que cada ordenación consigue sin pasar de ese HRI después.",
+            ),
+            wording.ordering_cells(o),
+            wording.ordering_uncertainty(o, r),
+        ],
+        size=12.5,
+    )
+
+
 def build(
     runs_dir: Path,
     out_path: Path,
@@ -719,6 +754,9 @@ def build(
     if charts["cells_equal"]:
         slide_cells(prs, r, charts["cells_equal"], period, equal_exigency=True)
     slide_out_of_time(prs, r, period)
+    ordering = ordering_check(runs_dir / "B" / segment, r)
+    if ordering is not None and not ordering["at_realised"].empty:
+        slide_ordering(prs, r, ordering, period)
     if not equivalence.empty:
         slide_equivalence(prs, r, equivalence, period)
     slide_closing(prs, r, has_equivalence=not equivalence.empty)

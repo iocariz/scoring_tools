@@ -168,6 +168,16 @@ uv run python generate_hri_deck.py --runs-dir output/exp_hri --segment exp-no-pr
 # closing recommendation) live in src/studies/hri/wording.py and are chosen from the figures — they were fixed text written for the
 # first result and became false with this one. The deck is still 10 slides; the closing slide gains "¿Fiarse de la ganancia del
 # HRI?" when the ordering gain exceeds 1% and the later cohort does not confirm it.
+# UPDATE 2026-12-12 — the ordering gain is NOT confirmed out of time, and the deck says so on a new slide (11 slides; slide 9
+# "A igual HRI posterior…", `src/studies/hri/out_of_time.py`, skipped when the HRI run lacks `data_clean.parquet` /
+# `data_booked.parquet`). Loan-level MR cohort of the pooled no-premium runs (7,879 booked loans with matured HRI, 163 events):
+# the 19 cells only the HRI ordering accepts showed 0.61% raw HRI in sample (8 events) and run 2.70% afterwards (615 loans,
+# 14 events); the 7 cells only b2 keeps run 2.07%. Paired bootstrap of the realised HRI, equal-exigency decision minus b2
+# decision: +0.13 pp [−0.10, +0.40] — not conclusive either way. Like for like (a ladder of MILP solves per ordering in 0.05
+# steps, each valued on the later cohort; largest in-sample production with realised HRI at or under a cap): ≤0.95% b2 €86.7M
+# vs HRI €77.6M (−10.6%); ≤1.00/1.05% €95.3M vs €85.4M (−10.3%); ≤1.10% +0.6%; ≤1.15% +8.7%; ≤1.20% +3.1%. I.e. near the
+# target b2 ordering does better afterwards; HRI ordering only wins at looser levels. One cohort, one population, 26–75 events
+# per ladder point. Iñigo decided the same day to leave the per-segment HRI target as it is.
 # 2026-12-02: the business confirmed the HRI comfort zone (0.91% vs b2 1.05%) is MEANT to be equivalent. It is not: the equivalent
 # HRI/b2 ratio by segment runs 0.86–0.99 (conso-known-no-premium 0.96, ab 0.90, cd 0.87, ef 0.99, pl-known-premium 0.93, precon
 # 0.86, pl-new 0.96) against the 0.87 the comfort zones imply, and it is always higher on the accepted book than on everything
