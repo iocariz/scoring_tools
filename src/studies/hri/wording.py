@@ -246,3 +246,112 @@ def unconfirmed_gain(r: dict) -> tuple[str, str] | None:
         f"esas celdas dan un HRI de {es(equal.mr_hri_pct, 2)} % frente a {es(b2.mr_hri_pct, 2)} % de la decisión de hoy. "
         "La ganancia no está confirmada fuera de muestra.",
     )
+
+
+def _signed(value: float, decimals: int = 2, suffix: str = "") -> str:
+    return "—" if math.isnan(value) else f"{value:+.{decimals}f}".replace(".", ",") + suffix
+
+
+def _thousands(value: int) -> str:
+    return f"{value:,}".replace(",", ".")
+
+
+def ordering_row(o: dict):
+    """La fila que se cita: el tope más exigente con intervalo; sin ninguno, el más exigente comparable."""
+    table = o["at_realised"].dropna(subset=["b2", "hri"])
+    if table.empty:
+        return None
+    measured = table.dropna(subset=["diff_lower", "diff_upper"])
+    return (measured if not measured.empty else table).iloc[0]
+
+
+def ordering_interval(row) -> str:
+    """«de −22,0 % a +5,1 %», o raya si no hay intervalo."""
+    if math.isnan(row["diff_lower"]) or math.isnan(row["diff_upper"]):
+        return "—"
+    return f"de {_signed(row['diff_lower'], 1, ' %')} a {_signed(row['diff_upper'], 1, ' %')}"
+
+
+def ordering_verdict(o: dict) -> str | None:
+    """«more» / «less» solo si el intervalo de la diferencia excluye el cero; si no, «unclear»."""
+    row = ordering_row(o)
+    if row is None:
+        return None
+    if row["diff_lower"] > 0:
+        return "more"
+    if row["diff_upper"] < 0:
+        return "less"
+    return "unclear"
+
+
+def ordering_title(o: dict, r: dict) -> str:
+    """Título de la diapositiva que contrasta la ordenación a igual HRI realizado."""
+    verdict = ordering_verdict(o)
+    start = "A igual HRI posterior, "
+    if verdict is None:
+        return start + "las dos ordenaciones no se pueden comparar"
+    if verdict == "more":
+        return start + "ordenar por HRI da más producción"
+    if verdict == "less":
+        return start + "ordenar por HRI da menos producción"
+    if (order_effect(r) or 0) > SMALL_EFFECT:
+        return start + "la ganancia de ordenar por HRI no se confirma"
+    return start + "no se distingue qué ordenación da más producción"
+
+
+def ordering_cells(o: dict) -> tuple[str, str]:
+    """Qué pasa después con las celdas que solo acepta cada ordenación (cifras, sin veredicto)."""
+    added, dropped = o["only_hri"], o["only_b2"]
+    return (
+        "Las celdas que cambian.",
+        f"Las {added['cells']} que solo acepta el HRI tenían un HRI observado de "
+        f"{es(added['before'].hri_pct, 2)} % en la muestra ({added['before'].events} impagos) y dan "
+        f"{es(added['after'].hri_pct, 2)} % después ({_thousands(added['after'].loans)} préstamos, "
+        f"{added['after'].events} impagos). Las {dropped['cells']} que solo acepta el b2 dan "
+        f"{es(dropped['after'].hri_pct, 2)} % después ({dropped['after'].events} impagos). Son pocos impagos en los dos grupos.",
+    )
+
+
+def ordering_uncertainty(o: dict) -> tuple[str, str]:
+    """Cuánta confianza merece la diferencia entre la decisión de hoy y la de igual exigencia."""
+    base = (
+        f"La cohorte posterior tiene {_thousands(o['later_loans'])} préstamos con HRI madurado y "
+        f"{o['later_events']} impagos. "
+    )
+    diff = o["difference"]
+    if diff is None:
+        return "Con qué confianza.", base + "No hay datos para medir la diferencia entre las dos decisiones."
+    conclusive = diff["lower"] > 0 or diff["upper"] < 0
+    worse = diff["share_b_worse"]
+    share = (
+        f"la de HRI sale peor en el {es(100 * worse, 0)} % de las réplicas"
+        if worse >= 0.5
+        else f"la de HRI sale mejor en el {es(100 * (1 - worse), 0)} % de las réplicas"
+    )
+    return (
+        "La diferencia entre las dos decisiones es concluyente."
+        if conclusive
+        else "La diferencia entre las dos decisiones no es concluyente.",
+        base + f"Entre la decisión de hoy y la de igual exigencia hay {_signed(diff['gap'])} puntos de HRI después "
+        f"(intervalo de {_signed(diff['lower'])} a {_signed(diff['upper'])}; {share}).",
+    )
+
+
+def ordering_summary(o: dict, r: dict) -> tuple[str, str] | None:
+    """La ganancia de ordenar por HRI contrastada a igual HRI posterior: punto del resumen y del cierre."""
+    row, verdict, order = ordering_row(o), ordering_verdict(o), order_effect(r)
+    if row is None or order is None:
+        return None
+    b2, equal, added = r["b2"], r["equal"], o["only_hri"]
+    text = (
+        f"A igual exigencia el HRI da {delta_pct(equal.production, b2.production)} de producción en la muestra. Con el mismo HRI "
+        f"posterior ({es(row['cap'], 2)} %) da {delta_pct(row['hri'], row['b2'])} (intervalo {ordering_interval(row)}), y las "
+        f"celdas que añade pasan de {es(added['before'].hri_pct, 2)} % a {es(added['after'].hri_pct, 2)} % de HRI."
+    )
+    if verdict == "more":
+        return "La ganancia de ordenar por HRI se mantiene después.", text
+    if verdict == "less":
+        return "Ordenar por HRI da menos producción después.", text
+    if order > SMALL_EFFECT:
+        return "La ganancia de ordenar por HRI no se confirma después.", text + " No conviene contar con ella."
+    return "Después no se distingue qué ordenación da más producción.", text
